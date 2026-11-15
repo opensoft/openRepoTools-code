@@ -636,9 +636,11 @@
 #      answers: 78, `lanes-index`'s refusal of `mode=primary` while the
 #      renderer's git half is not installed, whose text they repeat (agreement
 #      test 14); and `primary` itself for `commit`, whose primary form is
-#      T420's, and for a form that writes nothing, a dry run, which has no
-#      primary path yet; every other write runs the primary branch (T415).
-#      Never files mode instead.
+#      T420's. Every other write runs the primary branch (T415), a dry run
+#      included (`request-handoff <lane> --dry-run`, and `archive-rows` and
+#      `migrate-state-cells` without `--yes`): it takes one attempt and ends
+#      before its commit call (`pw_checkout`'s `PW_DRY`); no 69 is keyed on a
+#      dry run. Never files mode instead.
 #      Every other failure of the question — a configuration `lanes-index`
 #      refuses, a `lanes-index` too old to know `mode`, none to run, a crash,
 #      no answer within 2 s — runs the verb in files mode with one warning,
