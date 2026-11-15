@@ -2849,15 +2849,17 @@ def test_the_flush_helper_drops_the_whole_read_family(tmp_path):
     """T505 (C6): `reg_flush`, taken from `lanes-edit.sh` by its text (the
     script cannot be sourced), drops `.register`, `.aliases`, `.archive`,
     `.paths`, `.head`, `.outage`, every `.log.*` and `.logpath.*`, keeps
-    `.direct`, and empties `LANES_REGISTER_CACHE` (tasks:763; lane 5's NIT,
-    #165 6888923188)."""
+    `.direct` and the failed read's three members, `.rfail`, `.rmirror` and
+    `.rfend` (the comment above `reg_flush`), and empties
+    `LANES_REGISTER_CACHE` (tasks:763; lane 5's NIT, #165 6888923188, and its
+    note, #165 6899061358)."""
     found = re.search(r"^reg_flush\(\) *\{.*?^\}[ \t]*$", LANES_EDIT.read_text(encoding="utf-8"),
                       re.M | re.S)
     assert found, "lanes-edit.sh has no reg_flush"
     cache = tmp_path / "se"
     members = [".register", ".aliases", ".archive", ".paths", ".head", ".outage", ".log.repoA-1",
                ".logpath.repoA-1", ".log.%2c", ".logpath.%2c"]
-    kept = [".direct"]
+    kept = [".direct", ".rfail", ".rmirror", ".rfend"]
     for member in members + kept:
         (tmp_path / f"se{member}").write_text("cached\n", encoding="utf-8")
     script = (found.group(0) + '\nSE_CACHE_FILE="$1"; LANES_REGISTER_CACHE="$1.register"\n'
