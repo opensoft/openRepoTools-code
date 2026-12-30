@@ -1,7 +1,6 @@
 # Configuration only: no canary, review labels or queue commands in this PR.
 # Manual queue entry is separate from the advisory ci-pilot classifier.
 merge_queue:
-  mode: serial
   max_parallel_checks: 1
   queue_controls_comment: false
   reset_on_external_merge: always
