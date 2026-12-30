@@ -5393,7 +5393,7 @@ send it to the database only as a SCRAM verifier computed here.
                without it they read sslrootcert=<root file>
 
 Exit: 0 done · 2 refused, nothing written · 64 usage · 69 the admin connection
-failed, or the database refused a step."""
+failed, the database refused a step, or a revoked login kept its membership."""
 
 
 def _register_login_parts() -> dict:
@@ -5763,13 +5763,30 @@ def _login(opts: dict) -> int:
     return EXIT_OK
 
 
+def _register_grantors_query(login: str, group: str) -> str:
+    """Each role that granted `login` its membership of `group`, one a row, as
+    SQL writes its name. PostgreSQL 16 keeps a grant for each grantor."""
+    return ("SELECT quote_ident(pg_catalog.pg_get_userbyid(m.grantor)::text) "
+            "FROM pg_catalog.pg_auth_members m "
+            "JOIN pg_catalog.pg_roles a ON a.oid = m.member "
+            "JOIN pg_catalog.pg_roles g ON g.oid = m.roleid "
+            f"WHERE a.rolname = {_pg_quote(login)} AND g.rolname = {_pg_quote(group)} ORDER BY 1")
+
+
 def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
                   probe: dict, opts: dict) -> int:
     """§1.4'S REVOKE (Y:2302-2309; operations.md §2.4's `revoke`), for each of
     the engineer's logins in turn, the writer's first: its three steps, each
     one `--single-transaction` call that commits before the next, each step's
     result printed as it ends. A login that does not exist is said so; where
-    neither does, nothing is revoked (2)."""
+    neither does, nothing is revoked (2).
+
+    STEP 2 IS READ BACK: PostgreSQL 16's REVOKE takes away only the grant this
+    admin made, and for another grantor's it warns and succeeds. A membership
+    that is still there is named with its grantor and the statement that ends
+    it. The other steps still run, since each shuts something, and the exit is
+    69: a revoke is never called done while the login can write once it may log
+    in again."""
     states, groups = probe["logins"], parts["groups"]
     present = [(login, half) for login, half in logins if login in states]
     if not present:
@@ -5782,6 +5799,7 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
                       f"{'them' if len(missing) > 1 else 'it'} can be revoked; nothing was "
                       f"revoked")
     nologin, revoke_group, end_sessions = parts["revoke"]
+    kept: list[str] = []
     for login, half in logins:
         state = states.get(login)
         if state is None:
@@ -5795,8 +5813,14 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
                else "unchanged (it could not log in)"))
         sys.stdout.flush()
         _register_admin_psql(service, revoke_group, variables, single_transaction=True)
+        left = [row[0] for row in _register_reads(
+            service, "revoked", [_register_grantors_query(login, groups[half])],
+            command="login")[0]]
+        kept += [f"REVOKE {groups[half]} FROM {login} GRANTED BY {grantor};" for grantor in left]
         say(f"login {login}, step 2, its membership of {groups[half]} revoked: "
-            + ("done (an open session's next statement is refused: 42501)" if state["member"]
+            + (f"NOT DONE, it still holds the grant made by "
+               f"{' and by '.join(left)}" if left
+               else "done (an open session's next statement is refused: 42501)" if state["member"]
                else "unchanged (it held none)"))
         sys.stdout.flush()
         out = _register_admin_psql(service, end_sessions, variables, single_transaction=True)
@@ -5806,6 +5830,13 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
             + (f", {gone} gone before the signal" if gone else "")
             + f"; the admin held {login}'s privileges for this step alone")
         sys.stdout.flush()
+    if kept:
+        note(f"login revoke: NOT DONE. {opts['engineer']} cannot log in, but a membership "
+             f"another role granted is still there, and a REVOKE by the admin "
+             f"{probe['user']} does not end it: a login given LOGIN again would hold it. As a "
+             f"superuser, or as that role without the GRANTED BY, run: {' '.join(kept)} Then "
+             f"run `login revoke` again to check")
+        return EXIT_UNAVAILABLE
     return EXIT_OK
 
 
