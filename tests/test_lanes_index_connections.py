@@ -250,3 +250,37 @@ def test_login_revoke_is_not_done_while_a_membership_stays(engine):
     assert cluster.psql(held.format("alice"), dbname=DATABASE).stdout.strip() == "0"
     again = bench.login("revoke", "alice")
     assert again.returncode == 0, _said(again)
+
+
+INDEX_URLS = {
+    "a-socket-in-the-query": "postgresql:///{db}?host={root}&port={port}&user={user}",
+    "an-application-name": "postgresql://{user}@/{db}?host={quoted}&port={port}&application_name=old-index",
+    "a-short-connect-timeout": "postgresql://{user}@/{db}?host={quoted}&port={port}&connect_timeout=1",
+    "keyword-value-pairs": "host='{root}' port={port} dbname = {db} user={user} application_name=old-index",
+}
+
+
+@pytest.mark.parametrize("form", INDEX_URLS)
+def test_an_index_url_connects_in_each_form_psql_took(engine, tmp_path, form):
+    """A file with no `register_url=` is the index's own, whose URLs went to
+    `psql` as `-d <url>`: a socket in the query, `application_name=`,
+    `connect_timeout=1` and `keyword=value` pairs each still connect. `status`
+    names the host, the port and the database alone."""
+    cluster, bench = engine
+    url = INDEX_URLS[form].format(root=cluster.root, quoted=str(cluster.root).replace("/", "%2F"),
+                                  port=pgcluster.PORT, db=DATABASE, user=pgcluster.SUPERUSER)
+    conf = tmp_path / "lanes-index.conf"
+    conf.write_text(f"url={url}\nreader_url={url}\n", encoding="utf-8")
+    conf.chmod(0o600)
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "psql").write_text(f"#!/bin/sh\necho \"$PGAPPNAME $PGCONNECT_TIMEOUT\" >> '{shim}/env'\n"
+                               f"exec '{cluster.bindir}/psql' \"$@\"\n")
+    (shim / "psql").chmod(0o755)
+    bench.env.update(LANES_INDEX_CONFIG=str(conf), PATH=f"{shim}{os.pathsep}{bench.env['PATH']}")
+    proc = bench.command("status", pty_run=False)
+    assert "index: wiped - " in proc.stdout, _said(proc)       # it connected, and found no index yet
+    assert f"store: postgres {cluster.root}:{pgcluster.PORT}/{DATABASE} (configuration: " in proc.stdout, _said(proc)
+    name = "old-index" if "application_name" in url else "lanes-index"
+    timeout = "1" if "connect_timeout" in url else "5"
+    assert (shim / "env").read_text().split("\n")[0] == f"{name} {timeout}"
