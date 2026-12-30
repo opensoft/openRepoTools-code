@@ -10,6 +10,9 @@ its own with an empty template, from `tests/pgcluster.py`. A password is
 printed only to a terminal, so those runs have a pseudo-terminal."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import pty
 import re
@@ -106,6 +109,79 @@ def engine(empty_cluster, tmp_path):
 
 
 PGPASS_LINE = re.compile(r"[^:\s]+:(?:\d+|\*):[^:]+:[^:]+:\S+")
+
+
+def _password_of(cluster, role: str) -> str:
+    return cluster.psql(f"SELECT coalesce(rolpassword, 'none') FROM pg_authid "
+                        f"WHERE rolname = '{role}';").stdout.strip()
+
+
+def _verifies(verifier: str, password: str) -> bool:
+    """Whether a SCRAM-SHA-256 verifier is `password`'s (RFC 5803)."""
+    _name, salted, keys = verifier.split("$")
+    rounds, salt = salted.split(":")
+    key = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(rounds))
+    client = hmac.new(key, b"Client Key", hashlib.sha256).digest()
+    return base64.b64decode(keys.split(":")[0]) == hashlib.sha256(client).digest()
+
+
+def test_login_rotate_gives_the_indexer_a_new_password(engine):
+    """`login rotate --indexer`: the one-time password of `lanes_indexer` is
+    replaced where it was lost or never made (`--no-passwords`), printed once,
+    and named by the bootstrap that finds the role there already."""
+    cluster, bench = engine
+    early = bench.login("rotate", "--indexer", pty_run=True)
+    assert early.returncode == 2 and "`bootstrap` makes it" in early.stderr, _said(early)
+    first = bench.bootstrap("--admin-service", ADMIN, *BOOTSTRAP_INPUTS, "--no-passwords")
+    assert first.returncode == 0, _said(first)
+    assert _password_of(cluster, "lanes_indexer") == "none"
+    again = bench.bootstrap("--admin-service", ADMIN, *BOOTSTRAP_INPUTS, pty_run=True)
+    assert again.returncode == 0, _said(again)
+    assert "login rotate --indexer` gives it a new one" in again.stdout, _said(again)
+    piped = bench.login("rotate", "--indexer")
+    assert piped.returncode == 2 and "stdout is not a terminal" in piped.stderr, _said(piped)
+    secrets = []
+    for _ in range(2):
+        proc = bench.login("rotate", "--indexer", pty_run=True)
+        assert proc.returncode == 0, _said(proc)
+        lines = [line for line in proc.stdout.splitlines() if PGPASS_LINE.fullmatch(line)]
+        assert len(lines) == 1 and ":lanes_indexer:" in lines[0], _said(proc)
+        secrets.append(lines[0].rsplit(":", 1)[1])
+        assert _verifies(_password_of(cluster, "lanes_indexer"), secrets[-1])
+    assert secrets[0] != secrets[1]
+
+
+@pytest.mark.parametrize("args, words", [
+    (("add", "--indexer"), "login add takes no --indexer"),
+    (("revoke", "--indexer"), "login revoke takes no --indexer"),
+    (("rotate", "alice", "--indexer"), "login rotate takes --indexer alone"),
+    (("rotate", "--dump-job", "--indexer"), "login rotate takes --indexer alone"),
+], ids=["add", "revoke", "with-an-engineer", "with-the-dump-job"])
+def test_login_takes_indexer_for_rotate_alone(tmp_path, args, words):
+    proc = Bench(tmp_path).login(*args, pty_run=True)
+    assert proc.returncode == 64 and words in proc.stderr, _said(proc)
+
+
+def test_a_bootstrap_cut_after_its_roles_step_names_the_indexers_recovery(engine, tmp_path):
+    """The roles step commits and its answer is lost: `lanes_indexer` has a
+    password nobody saw, so the 69 names the command that gives a new one."""
+    cluster, bench = engine
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "psql").write_text(
+        f"#!/bin/sh\ncat > '{shim}/script'\n'{cluster.bindir}/psql' \"$@\" < '{shim}/script' || exit\n"
+        f"if grep -q 'CREATE ROLE lanes_indexer' '{shim}/script'; then\n"
+        f"  echo 'server closed the connection unexpectedly' >&2; exit 2\nfi\n")
+    (shim / "psql").chmod(0o755)
+    whole = bench.env["PATH"]
+    bench.env["PATH"] = f"{shim}{os.pathsep}{whole}"
+    cut = bench.bootstrap("--admin-service", ADMIN, *BOOTSTRAP_INPUTS, pty_run=True)
+    assert cut.returncode == 69, _said(cut)
+    assert "`lanes-index login rotate --indexer` gives it a new one" in cut.stderr, _said(cut)
+    assert _password_of(cluster, "lanes_indexer").startswith("SCRAM-SHA-256$")
+    bench.env["PATH"] = whole
+    proc = bench.login("rotate", "--indexer", pty_run=True)
+    assert proc.returncode == 0, _said(proc)
 
 
 def test_the_bootstrap_refuses_an_index_schema_the_indexer_cannot_use(engine):
