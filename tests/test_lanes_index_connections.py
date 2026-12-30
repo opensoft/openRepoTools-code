@@ -108,6 +108,38 @@ def engine(empty_cluster, tmp_path):
 PGPASS_LINE = re.compile(r"[^:\s]+:(?:\d+|\*):[^:]+:[^:]+:\S+")
 
 
+def test_the_bootstrap_refuses_an_index_schema_the_indexer_cannot_use(engine):
+    """`CREATE SCHEMA IF NOT EXISTS ... AUTHORIZATION` passes over a schema
+    another role owns, which `lanes_indexer` could then neither read nor
+    write: refused (2) before any write, the owner named. The refusal's own
+    steps then lead to a bootstrap that succeeds."""
+    cluster, bench = engine
+    cluster.psql("CREATE ROLE old_indexer LOGIN; CREATE SCHEMA lanes_index AUTHORIZATION old_indexer; "
+                 "SET ROLE old_indexer; CREATE TABLE lanes_index.schema_version (version integer);",
+                 dbname=DATABASE)
+    full = ("--admin-service", ADMIN, *BOOTSTRAP_INPUTS, "--no-passwords")
+    made = ("SELECT count(*) FROM pg_roles WHERE rolname LIKE 'lanes\\_register%' OR "
+            "rolname = 'lanes_indexer' UNION ALL "
+            "SELECT count(*) FROM pg_namespace WHERE nspname = 'lanes_register';")
+    proc = bench.bootstrap(*full)
+    assert proc.returncode == 2 and proc.stdout == "", _said(proc)
+    for words in ("the schema lanes_index exists, and old_indexer owns it",
+                  "ALTER SCHEMA lanes_index OWNER TO lanes_indexer", "bootstrap --roles-only makes"):
+        assert words in proc.stderr, _said(proc)
+    assert cluster.psql(made, dbname=DATABASE).stdout.split() == ["0", "0"], "the refused run wrote"
+    roles = bench.bootstrap("--admin-service", ADMIN, "--roles-only", "--no-passwords")
+    assert roles.returncode == 0, _said(roles)
+    cluster.psql("ALTER SCHEMA lanes_index OWNER TO lanes_indexer;", dbname=DATABASE)
+    proc = bench.bootstrap(*full)
+    assert proc.returncode == 2 and "1 of its relations belong to another role" in proc.stderr, _said(proc)
+    cluster.psql("ALTER TABLE lanes_index.schema_version OWNER TO lanes_indexer;", dbname=DATABASE)
+    proc = bench.bootstrap(*full)
+    assert proc.returncode == 0, _said(proc)
+    assert cluster.psql("SELECT has_schema_privilege('lanes_indexer', 'lanes_index', 'USAGE, CREATE'), "
+                        "has_table_privilege('lanes_indexer', 'lanes_index.schema_version', 'INSERT');",
+                        dbname=DATABASE).stdout.strip() == "t|t"
+
+
 def test_login_revoke_is_not_done_while_a_membership_stays(engine):
     """PostgreSQL 16's REVOKE ends only its own grantor's grant, and only warns
     of another's. A revoke through a second admin says which membership stays

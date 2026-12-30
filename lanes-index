@@ -4663,6 +4663,23 @@ def _register_indexer_login_query() -> str:
             f"WHERE rolname = {_pg_quote(_REGISTER_INDEXER)}")
 
 
+def _register_index_owner_query() -> str:
+    """`lanes_index`, where it exists: its owner's name as SQL writes it,
+    whether `lanes_indexer` holds its owner's privileges, and how many of its
+    relations' owners' it does not. `CREATE SCHEMA IF NOT EXISTS` passes over
+    a schema that is there, whoever owns it, so one the indexer could not use
+    is refused before any write."""
+    def held(owner: str) -> str:
+        return (f"EXISTS (SELECT 1 FROM pg_catalog.pg_roles i "
+                f"WHERE i.rolname = {_pg_quote(_REGISTER_INDEXER)} "
+                f"AND pg_catalog.pg_has_role(i.oid, {owner}, 'USAGE'))")
+    return (f"SELECT quote_ident(pg_catalog.pg_get_userbyid(n.nspowner)::text), "
+            f"{held('n.nspowner')}, (SELECT count(*) FROM pg_catalog.pg_class c "
+            f"WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') "
+            f"AND NOT {held('c.relowner')}) "
+            f"FROM pg_catalog.pg_namespace n WHERE n.nspname = 'lanes_index'")
+
+
 def _register_states_query() -> str:
     """THE STATES §1.4'S STATEMENTS LEAVE, each true where it already stands:
     PUBLIC holds no privilege on the database; the two groups and the indexer
@@ -4883,7 +4900,8 @@ def _register_probe(service: str, schema: str) -> dict:
                _register_schema_query(schema),
                _register_states_query(),
                _register_fingerprint_query(schema),
-               _register_indexer_login_query()] + _register_scope_queries(schema)
+               _register_indexer_login_query(),
+               _register_index_owner_query()] + _register_scope_queries(schema)
     res = _register_reads(service, "probe", queries)
     admin = _register_one_row(res[0], 6, "the admin")
     schema_rows = res[2]
@@ -4899,7 +4917,9 @@ def _register_probe(service: str, schema: str) -> dict:
         "fingerprint": _register_one_row(res[4], 1, "the privileges' digest")[0],
         "indexer_login": None if not res[5] else _register_flag(
             _register_one_row(res[5], 1, "the indexer's LOGIN")[0]),
-        "scope": [row for rows in res[6:] for row in rows],
+        "index_owner": None if not res[6] else _register_one_row(
+            res[6], 3, "the owner of lanes_index"),
+        "scope": [row for rows in res[7:] for row in rows],
     }
 
 
@@ -5130,6 +5150,20 @@ def _bootstrap(opts: dict) -> int:
     plan = [] if roles_only else register_migration_plan(
         None if state is None else state["version"])
     primary = state is not None and state["mode"] == "primary"
+    if probe["index_owner"] is not None and not roles_only and not primary:
+        owner, held, others = probe["index_owner"]
+        if not _register_flag(held) or others != "0":
+            raise Refusal(
+                f"bootstrap: the schema lanes_index exists, and "
+                + (f"{owner} owns it" if not _register_flag(held) else
+                   f"{others} of its relations belong to another role")
+                + f", so {_REGISTER_INDEXER}, which url= logs in as, could not read or write "
+                f"the index (design.md §1.4). The bootstrap changes no existing object's "
+                f"owner. By hand, make {_REGISTER_INDEXER} the owner of the schema and of "
+                f"everything in it (ALTER SCHEMA lanes_index OWNER TO {_REGISTER_INDEXER}, "
+                f"then ALTER TABLE, VIEW and SEQUENCE), then run it again"
+                + ("" if _REGISTER_INDEXER in probe["roles"] else
+                   f"; bootstrap --roles-only makes {_REGISTER_INDEXER} first"))
 
     names = register_role_names()
     grant = _register_role_block_parts()[1]
