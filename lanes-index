@@ -3057,7 +3057,7 @@ CREATE TABLE object_holds (                    -- each lane's LAST line per obje
   utc_ts        timestamptz,
   file          text    COLLATE "C" NOT NULL,
   ordinal       integer NOT NULL,
-  superseded_by text,                          -- another lane whose last line on it is TAKEOVER
+  superseded_by text,                          -- the lane whose TAKEOVER displaced it (commit_write, 7)
   spellings     text[],                        -- D19, a live claim's: as typed, canonical key, the writer's aliases
   exempt        boolean NOT NULL DEFAULT false, -- set only by an import, on a pair already at C
   seq           bigint  NOT NULL REFERENCES journal (seq),
@@ -3275,6 +3275,7 @@ DECLARE
   v_wmode text;                                 -- written_mode and mode of the rows written
   v_holds jsonb := coalesce(p_entry -> 'object_holds', '[]');
   v_gone  text[] := '{}';                       -- case 6a: the objects whose holds step 6 deleted
+  v_marks jsonb;                                -- step 7's superseded_by for each touched hold
   v_imp   journal;
   v_prior jsonb;                                -- the restore form's: what its cutover replaces
   v_line  doc_lines;
@@ -3605,43 +3606,83 @@ SELECT v_seq, nullif(v_head, -1), p_write_id, e.*, p_entry -> 'act' ->> 'id'  --
     utc_ts = EXCLUDED.utc_ts, session = EXCLUDED.session, for_lane = EXCLUDED.for_lane,
     raw = EXCLUDED.raw, seq = EXCLUDED.seq, mode = EXCLUDED.mode,
     workstation = EXCLUDED.workstation, repo_spellings = EXCLUDED.repo_spellings;
-  -- superseded_by, #160's rule (code/lanes-index:1013-1036): a lane's state on an object is
-  -- its own last line on it, and another lane whose own last line on it is a TAKEOVER
-  -- supersedes it. The stored rows of each touched object are re-marked first, against the
-  -- incoming rows, so no transient pair of live claims trips one_live_claim. An object whose
-  -- hold step 6 deleted is touched though the entry sends no hold on it (case 6a; lane 3's
-  -- ruling, #165 6771318480). A re-mark stamps no seq or mode, so D19 never takes such a row
-  -- for this entry's own claim, and an exempt row keeps its files mode.
+  -- superseded_by, by superseded_by()'s rule in code/lanes-edit.sh (opensoft/openRepoTools#74):
+  -- a lane's state on an object is its own last line on it, and
+  --   - a TAKEOVER is displaced only by another lane's TAKEOVER that names it (`<- lane:<x>`, x
+  --     its name or, after a rename, its old one), so a chain resolves to its last taker;
+  --   - any other verb is displaced by any other lane's TAKEOVER, and the taker named is one
+  --     that nothing displaces, where there is one.
+  -- Two that name each other are read by their lines' seq, which the log files do not have: the
+  -- later write holds. At one seq, an import's, nothing says which came last, so both hold, as
+  -- in the shell. Two takers that do not name each other both hold too: a second such write is
+  -- LR005, and an import marks them exempt, since they were at C already.
+  -- An object whose hold step 6 deleted is touched though the entry sends no hold on it (case
+  -- 6a; lane 3's ruling, #165 6771318480). A re-mark stamps no seq or mode, so D19 never takes
+  -- such a row for this entry's own claim, and an exempt row keeps its files mode.
+  v_gone := v_gone || ARRAY(SELECT i.object FROM jsonb_to_recordset(v_holds) AS i(object text));
+  WITH e AS (                                   -- each lane's last line on a touched object
+    SELECT i.object, i.lane_key, i.verb, i.file, i.ordinal
+    FROM jsonb_to_recordset(v_holds) AS i(object text, lane_key text, verb text, file text,
+                                          ordinal integer)
+    UNION ALL
+    SELECT s.object, s.lane_key, s.verb, s.file, s.ordinal FROM object_holds s
+    WHERE s.object = ANY (v_gone)
+      AND NOT v_holds @> jsonb_build_array(jsonb_build_object('object', s.object,
+                                                              'lane_key', s.lane_key))),
+  t AS (                                        -- the TAKEOVERs: the lane each names, its seq
+    SELECT e.object, e.lane_key, coalesce(l.seq, -1) AS seq,
+           CASE WHEN l.ref = '←' AND l.payload LIKE 'lane:%'
+                THEN lower(substr(l.payload, 6) COLLATE "C") END AS names
+    FROM e LEFT JOIN log_lines l ON l.file = e.file AND l.ordinal = e.ordinal
+    WHERE e.verb = 'TAKEOVER'),
+  n AS (                                        -- lane_key's TAKEOVER, and one that names it
+    SELECT o.object, o.lane_key, o.seq, t.lane_key AS taker, t.seq AS taker_seq
+    FROM t JOIN t o ON o.object = t.object AND o.lane_key <> t.lane_key
+    WHERE t.names = o.lane_key
+       OR EXISTS (SELECT 1 FROM lanes a, jsonb_array_elements_text(
+                    CASE jsonb_typeof(a.aliases) WHEN 'array' THEN a.aliases ELSE '[]' END) w
+                  WHERE a.lane_key = o.lane_key AND lower(w COLLATE "C") = t.names)),
+  d AS (                                        -- the displaced ones
+    SELECT n.object, n.lane_key, min(n.taker) AS taker FROM n
+    WHERE n.taker_seq > n.seq
+       OR (n.taker_seq = n.seq AND NOT EXISTS (
+             SELECT 1 FROM n b WHERE b.object = n.object AND b.lane_key = n.taker
+                                 AND b.taker = n.lane_key))
+    GROUP BY n.object, n.lane_key),
+  h AS (                                        -- the TAKEOVERs that hold
+    SELECT t.object, min(t.lane_key) AS taker, count(*) AS live FROM t
+    WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.object = t.object AND d.lane_key = t.lane_key)
+    GROUP BY t.object)
+  SELECT coalesce(jsonb_agg(jsonb_build_object('object', e.object, 'lane_key', e.lane_key,
+           'by', CASE WHEN e.verb = 'TAKEOVER' THEN d.taker
+                      ELSE coalesce(h.taker, (SELECT min(t.lane_key) FROM t
+                                              WHERE t.object = e.object)) END,
+           'shared', e.verb = 'TAKEOVER' AND d.taker IS NULL AND h.live > 1)), '[]')
+  INTO v_marks
+  FROM e LEFT JOIN d ON d.object = e.object AND d.lane_key = e.lane_key
+         LEFT JOIN h ON h.object = e.object;
+  -- The touched rows are parked first, each superseded by itself, then the incoming rows are
+  -- written and the stored ones re-marked, so no transient pair of live claims trips
+  -- one_live_claim: a pair that trips it is one the write would leave.
   BEGIN                                         -- a 23505 on one_live_claim is LR005
-  UPDATE object_holds h SET superseded_by = (
-    SELECT min(e.lane_key) FROM (
-      SELECT i.object, i.lane_key, i.verb
-      FROM jsonb_to_recordset(v_holds) AS i(object text, lane_key text, verb text)
-      UNION ALL
-      SELECT s.object, s.lane_key, s.verb FROM object_holds s
-      WHERE NOT v_holds @> jsonb_build_array(jsonb_build_object('object', s.object,
-                                                                'lane_key', s.lane_key))) e
-    WHERE e.object = h.object AND e.lane_key <> h.lane_key AND e.verb = 'TAKEOVER')
-  WHERE v_holds @> jsonb_build_array(jsonb_build_object('object', h.object))
-     OR h.object = ANY (v_gone);
+  UPDATE object_holds SET superseded_by = lane_key WHERE object = ANY (v_gone);
   INSERT INTO object_holds (object, lane_key, lane, verb, utc_ts, file, ordinal, superseded_by,
                             spellings, exempt, seq, mode)
-  SELECT x.object, x.lane_key, x.lane, x.verb, x.utc_ts, x.file, x.ordinal,
-         (SELECT min(e.lane_key) FROM (
-            SELECT i.object, i.lane_key, i.verb
-            FROM jsonb_to_recordset(v_holds) AS i(object text, lane_key text, verb text)
-            UNION ALL
-            SELECT s.object, s.lane_key, s.verb FROM object_holds s
-            WHERE NOT v_holds @> jsonb_build_array(jsonb_build_object('object', s.object,
-                                                                      'lane_key', s.lane_key))) e
-          WHERE e.object = x.object AND e.lane_key <> x.lane_key AND e.verb = 'TAKEOVER'),
-         x.spellings, v_kind = 'import' AND coalesce(x.exempt, false), v_seq, v_wmode
+  SELECT x.object, x.lane_key, x.lane, x.verb, x.utc_ts, x.file, x.ordinal, m.by,
+         x.spellings, v_kind = 'import' AND (coalesce(x.exempt, false) OR coalesce(m.shared, false)),
+         v_seq, v_wmode
   FROM jsonb_to_recordset(v_holds) AS x(object text, lane_key text, lane text, verb text,
        utc_ts timestamptz, file text, ordinal integer, spellings text[], exempt boolean)
+  LEFT JOIN jsonb_to_recordset(v_marks) AS m(object text, lane_key text, by text, shared boolean)
+    ON m.object = x.object AND m.lane_key = x.lane_key
   ON CONFLICT (object, lane_key) DO UPDATE SET lane = EXCLUDED.lane, verb = EXCLUDED.verb,
     utc_ts = EXCLUDED.utc_ts, file = EXCLUDED.file, ordinal = EXCLUDED.ordinal,
     superseded_by = EXCLUDED.superseded_by, spellings = EXCLUDED.spellings,
     exempt = EXCLUDED.exempt, seq = EXCLUDED.seq, mode = EXCLUDED.mode;
+  UPDATE object_holds s SET superseded_by = m.by
+  FROM jsonb_to_recordset(v_marks) AS m(object text, lane_key text, by text)
+  WHERE s.object = ANY (v_gone) AND s.object = m.object AND s.lane_key = m.lane_key
+    AND s.superseded_by IS DISTINCT FROM m.by;
   EXCEPTION WHEN unique_violation THEN
     GET STACKED DIAGNOSTICS v_con = CONSTRAINT_NAME, v_det = PG_EXCEPTION_DETAIL;
     IF v_con = 'one_live_claim' THEN
