@@ -2,8 +2,8 @@
 """`lanes-index`'s connections on real PostgreSQL 16: what `bootstrap` and
 `login` leave behind (operations.md section 2.4) - an indexer that can use its
 schema, a lost indexer password that can be replaced, and a revoke that is
-called done only where no membership stays - and the index's own `url=`, which
-connects in each form `psql -d` took.
+called done only where no membership stays - and what `status` says of where
+the index's own `url=` connects.
 
 Roles are global to a cluster, so each case that connects takes a cluster of
 its own with an empty template, from `tests/pgcluster.py`. A password is
@@ -87,7 +87,7 @@ def _said(proc: subprocess.CompletedProcess) -> str:
     return f"exit {proc.returncode}\nstdout: {out}\nstderr: {proc.stderr}"
 
 
-@pytest.fixture()
+@pytest.fixture
 def empty_cluster(pg_engine):
     cluster = pgcluster.Cluster(pg_engine.bindir, "")
     try:
@@ -97,7 +97,7 @@ def empty_cluster(pg_engine):
         cluster.destroy()
 
 
-@pytest.fixture()
+@pytest.fixture
 def engine(empty_cluster, tmp_path):
     """The case's cluster, holding none of the bootstrap's roles, and a bench
     whose service `admin` names its superuser and a database of its own."""
@@ -131,7 +131,8 @@ def test_login_rotate_gives_the_indexer_a_new_password(engine):
     and named by the bootstrap that finds the role there already."""
     cluster, bench = engine
     early = bench.login("rotate", "--indexer", pty_run=True)
-    assert early.returncode == 2 and "`bootstrap` makes it" in early.stderr, _said(early)
+    assert early.returncode == 2, _said(early)
+    assert "`bootstrap` makes it" in early.stderr, _said(early)
     first = bench.bootstrap("--admin-service", ADMIN, *BOOTSTRAP_INPUTS, "--no-passwords")
     assert first.returncode == 0, _said(first)
     assert _password_of(cluster, "lanes_indexer") == "none"
@@ -139,13 +140,15 @@ def test_login_rotate_gives_the_indexer_a_new_password(engine):
     assert again.returncode == 0, _said(again)
     assert "login rotate --indexer` gives it a new one" in again.stdout, _said(again)
     piped = bench.login("rotate", "--indexer")
-    assert piped.returncode == 2 and "stdout is not a terminal" in piped.stderr, _said(piped)
+    assert piped.returncode == 2, _said(piped)
+    assert "stdout is not a terminal" in piped.stderr, _said(piped)
     secrets = []
     for _ in range(2):
         proc = bench.login("rotate", "--indexer", pty_run=True)
         assert proc.returncode == 0, _said(proc)
         lines = [line for line in proc.stdout.splitlines() if PGPASS_LINE.fullmatch(line)]
-        assert len(lines) == 1 and ":lanes_indexer:" in lines[0], _said(proc)
+        assert len(lines) == 1, _said(proc)
+        assert ":lanes_indexer:" in lines[0], _said(proc)
         secrets.append(lines[0].rsplit(":", 1)[1])
         assert _verifies(_password_of(cluster, "lanes_indexer"), secrets[-1])
     assert secrets[0] != secrets[1]
@@ -159,7 +162,8 @@ def test_login_rotate_gives_the_indexer_a_new_password(engine):
 ], ids=["add", "revoke", "with-an-engineer", "with-the-dump-job"])
 def test_login_takes_indexer_for_rotate_alone(tmp_path, args, words):
     proc = Bench(tmp_path).login(*args, pty_run=True)
-    assert proc.returncode == 64 and words in proc.stderr, _said(proc)
+    assert proc.returncode == 64, _said(proc)
+    assert words in proc.stderr, _said(proc)
 
 
 def test_a_bootstrap_cut_after_its_roles_step_names_the_indexers_recovery(engine, tmp_path):
@@ -198,7 +202,8 @@ def test_the_bootstrap_refuses_an_index_schema_the_indexer_cannot_use(engine):
             "rolname = 'lanes_indexer' UNION ALL "
             "SELECT count(*) FROM pg_namespace WHERE nspname = 'lanes_register';")
     proc = bench.bootstrap(*full)
-    assert proc.returncode == 2 and proc.stdout == "", _said(proc)
+    assert proc.returncode == 2, _said(proc)
+    assert proc.stdout == "", _said(proc)
     for words in ("the schema lanes_index exists, and old_indexer owns it",
                   "ALTER SCHEMA lanes_index OWNER TO lanes_indexer", "bootstrap --roles-only makes"):
         assert words in proc.stderr, _said(proc)
@@ -207,7 +212,8 @@ def test_the_bootstrap_refuses_an_index_schema_the_indexer_cannot_use(engine):
     assert roles.returncode == 0, _said(roles)
     cluster.psql("ALTER SCHEMA lanes_index OWNER TO lanes_indexer;", dbname=DATABASE)
     proc = bench.bootstrap(*full)
-    assert proc.returncode == 2 and "1 of its relations belong to another role" in proc.stderr, _said(proc)
+    assert proc.returncode == 2, _said(proc)
+    assert "1 of its relations belong to another role" in proc.stderr, _said(proc)
     cluster.psql("ALTER TABLE lanes_index.schema_version OWNER TO lanes_indexer;", dbname=DATABASE)
     proc = bench.bootstrap(*full)
     assert proc.returncode == 0, _said(proc)
@@ -235,7 +241,8 @@ def test_login_revoke_is_not_done_while_a_membership_stays(engine):
         assert added.returncode == 0, _said(added)
         assert cluster.psql(held.format(engineer), dbname=DATABASE).stdout.strip() == "2"
     own = bench.login("revoke", "bob", service="admin1")
-    assert own.returncode == 0 and "NOT DONE" not in own.stdout, _said(own)
+    assert own.returncode == 0, _said(own)
+    assert "NOT DONE" not in own.stdout, _said(own)
     assert cluster.psql(held.format("bob"), dbname=DATABASE).stdout.strip() == "0"
 
     proc = bench.login("revoke", "alice")
@@ -252,35 +259,18 @@ def test_login_revoke_is_not_done_while_a_membership_stays(engine):
     assert again.returncode == 0, _said(again)
 
 
-INDEX_URLS = {
-    "a-socket-in-the-query": "postgresql:///{db}?host={root}&port={port}&user={user}",
-    "an-application-name": "postgresql://{user}@/{db}?host={quoted}&port={port}&application_name=old-index",
-    "a-short-connect-timeout": "postgresql://{user}@/{db}?host={quoted}&port={port}&connect_timeout=1",
-    "keyword-value-pairs": "host='{root}' port={port} dbname = {db} user={user} application_name=old-index",
-}
-
-
-@pytest.mark.parametrize("form", INDEX_URLS)
-def test_an_index_url_connects_in_each_form_psql_took(engine, tmp_path, form):
-    """A file with no `register_url=` is the index's own, whose URLs went to
-    `psql` as `-d <url>`: a socket in the query, `application_name=`,
-    `connect_timeout=1` and `keyword=value` pairs each still connect. `status`
-    names the host, the port and the database alone."""
+def test_status_names_the_host_port_and_database_alone(engine, tmp_path):
+    """`status` prints where the index's `url=` connects from the parts it is
+    mapped to, never from its text: no user, and so nothing a mistyped
+    password could be read as."""
     cluster, bench = engine
-    url = INDEX_URLS[form].format(root=cluster.root, quoted=str(cluster.root).replace("/", "%2F"),
-                                  port=pgcluster.PORT, db=DATABASE, user=pgcluster.SUPERUSER)
+    host = str(cluster.root).replace("/", "%2F")
+    url = f"postgresql://{pgcluster.SUPERUSER}@{host}:{pgcluster.PORT}/{DATABASE}"
     conf = tmp_path / "lanes-index.conf"
     conf.write_text(f"url={url}\nreader_url={url}\n", encoding="utf-8")
     conf.chmod(0o600)
-    shim = tmp_path / "shim"
-    shim.mkdir()
-    (shim / "psql").write_text(f"#!/bin/sh\necho \"$PGAPPNAME $PGCONNECT_TIMEOUT\" >> '{shim}/env'\n"
-                               f"exec '{cluster.bindir}/psql' \"$@\"\n")
-    (shim / "psql").chmod(0o755)
-    bench.env.update(LANES_INDEX_CONFIG=str(conf), PATH=f"{shim}{os.pathsep}{bench.env['PATH']}")
+    bench.env["LANES_INDEX_CONFIG"] = str(conf)
     proc = bench.command("status", pty_run=False)
     assert "index: wiped - " in proc.stdout, _said(proc)       # it connected, and found no index yet
-    assert f"store: postgres {cluster.root}:{pgcluster.PORT}/{DATABASE} (configuration: " in proc.stdout, _said(proc)
-    name = "old-index" if "application_name" in url else "lanes-index"
-    timeout = "1" if "connect_timeout" in url else "5"
-    assert (shim / "env").read_text().split("\n")[0] == f"{name} {timeout}"
+    where = f"store: postgres {cluster.root}:{pgcluster.PORT}/{DATABASE} (configuration: "
+    assert where in proc.stdout, _said(proc)

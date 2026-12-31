@@ -1618,10 +1618,11 @@ NO_ECHO_REFUSALS = [
      "an `@` after its host"),
     ("R5-url-port", f"url=postgresql://h.invalid:{CONFIG_SECRET}/d\n", 2,
      "a port that is not a number"),
-    ("R5-url-pairs-port", f"url=host=h.invalid port={CONFIG_SECRET}\n", 2,
-     "a port that is not a number"),
-    ("R5-url-pairs", f"url=host=h.invalid {CONFIG_SECRET}\n", 2,
-     "neither a `postgresql://` URL nor `keyword=value` pairs"),
+    # #160's own URLs, in a file with no `register_url=`, are refused alike: the
+    # keyword form, whose refusal names the form it expects, and a parameter
+    # outside the six (lane 3's ruling, opensoft/openRepoTools#165 6747313608).
+    ("R5-url-keyword-form", f"url=host=h.invalid dbname={CONFIG_SECRET}\n", 2,
+     "is not a `postgresql://` URL"),
     ("R7-mode", f"mode={CONFIG_URI}\n", 2, "`mode=`"),
     ("R10-no-reader",
      f"register_url=postgresql://u@h.invalid/d\nregister_label={CONFIG_SECRET}\n", 2,
@@ -1635,11 +1636,8 @@ NO_ECHO_REFUSALS = [
     ("R13-parameter-value",
      f"register_url=postgresql://u@h.invalid/d?application_name={CONFIG_SECRET}\n", 2,
      "`application_name=`"),
-    ("R13-index-parameter", f"url=postgresql://u@h.invalid/d?keepalives={CONFIG_SECRET}\n", 2,
-     "`keepalives=`"),
-    ("R13-beside-register_url",
-     f"url=postgresql://u@h.invalid/d?application_name={CONFIG_SECRET}\n"
-     f"register_url=postgresql://u@h.invalid/d\n", 2, "`application_name=`"),
+    ("R13-index-parameter", f"url=postgresql://u@h.invalid/d?application_name={CONFIG_SECRET}\n", 2,
+     "`application_name=`"),
     ("R14-connect_timeout",
      f"register_url=postgresql://u@h.invalid/d?connect_timeout={CONFIG_SECRET}\n", 2,
      "`connect_timeout=`"),

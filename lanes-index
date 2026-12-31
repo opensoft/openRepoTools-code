@@ -324,37 +324,6 @@ PG_URL_PARAMS = {
     "connect_timeout": "PGCONNECT_TIMEOUT",
 }
 
-#: WHAT #160'S OWN URLS MAY ALSO CARRY: every other libpq keyword that has a
-#: `PG*` variable. `url=` and `reader_url=` went to `psql` as `-d <url>` before
-#: Question 11, so a file with no `register_url=` keeps what worked there
-#: (`load_config`). A register's URLs take the six above alone (contracts/config.md
-#: section 4, R13). A keyword with no variable, such as `keepalives`, cannot be
-#: handed on, and one that names a secret or another file is not.
-PG_INDEX_URL_PARAMS = {
-    **PG_URL_PARAMS,
-    "host": "PGHOST",
-    "hostaddr": "PGHOSTADDR",
-    "port": "PGPORT",
-    "dbname": "PGDATABASE",
-    "user": "PGUSER",
-    "application_name": "PGAPPNAME",
-    "options": "PGOPTIONS",
-    "client_encoding": "PGCLIENTENCODING",
-    "channel_binding": "PGCHANNELBINDING",
-    "require_auth": "PGREQUIREAUTH",
-    "requirepeer": "PGREQUIREPEER",
-    "load_balance_hosts": "PGLOADBALANCEHOSTS",
-    "gssencmode": "PGGSSENCMODE",
-    "krbsrvname": "PGKRBSRVNAME",
-    "sslcertmode": "PGSSLCERTMODE",
-    "sslcompression": "PGSSLCOMPRESSION",
-    "sslcrl": "PGSSLCRL",
-    "sslcrldir": "PGSSLCRLDIR",
-    "sslsni": "PGSSLSNI",
-    "ssl_min_protocol_version": "PGSSLMINPROTOCOLVERSION",
-    "ssl_max_protocol_version": "PGSSLMAXPROTOCOLVERSION",
-}
-
 #: NEVER HANDED ON FROM THE CALLER'S ENVIRONMENT (Y:4970; lane 5's 6579523948,
 #: accepted by lane 3 in 6579562840): a password, and each variable that points
 #: libpq at a file the configuration did not name. `PGPASSFILE` is then set to
@@ -401,33 +370,15 @@ _PG_URL_SECRET = ("The secret lives only in the 0600 libpq password file, never 
                   "command line or a log can show")
 
 
-def _pg_keyword_pairs(text: str, what: str) -> list[tuple[str, str]]:
-    """libpq's `keyword=value ...` connection string (`conninfo_parse`): blanks
-    may stand round the `=`, a value may be quoted by `'`, and a backslash
-    keeps the character after it. One that does not read so is refused, and
-    no part of it is shown."""
-    pairs, i = [], 0
-    pair = re.compile(r"\s*([^\s=]+)\s*=\s*(?:'((?:[^'\\]|\\.)*)'(?=\s|$)|((?:[^\s'\\]|\\.)"
-                      r"(?:[^\s\\]|\\.)*)?(?=\s|$))", re.DOTALL)
-    while text[i:].strip():
-        m = pair.match(text, i)
-        if not m:
-            raise Refusal(f"{what} is neither a `postgresql://` URL nor `keyword=value` pairs")
-        pairs.append((m.group(1), re.sub(r"\\(.)", r"\1", m.group(2) or m.group(3) or "",
-                                         flags=re.DOTALL)))
-        i = m.end()
-    return pairs
-
-
 def pg_env_where(env: dict) -> str:
     """WHERE A CONNECTION GOES, as `status` prints it: its host, port and
     database alone, out of `pg_url_env`'s parts, and never its URL's text."""
-    host = env.get("PGHOST") or env.get("PGHOSTADDR") or "(default host)"
     port = env.get("PGPORT", "").strip(",")
-    return f"{host}{':' + port if port else ''}/{env.get('PGDATABASE', '')}"
+    return (f"{env.get('PGHOST') or '(default host)'}{':' + port if port else ''}"
+            f"/{env.get('PGDATABASE', '')}")
 
 
-def pg_url_env(url: str, what: str = "the URL", *, index: bool = False) -> dict:
+def pg_url_env(url: str, what: str = "the URL") -> dict:
     """THE ONE MAPPING from a configured URL to the `PG*` variables of the
     `psql` child that connects with it (Question 11; SVC-2, design
     Y:3798-3819). No `lanes-index` path puts a connection string in an
@@ -448,23 +399,17 @@ def pg_url_env(url: str, what: str = "the URL", *, index: bool = False) -> dict:
     `password=`; a port that is not a number and a database with an `@` in it,
     since a password with an unescaped `/` reads as both; a query parameter
     outside the six, or one named twice; and a `connect_timeout` that is not a
-    whole number of at least 2 seconds.
-
-    `index` is for #160's own URLs, in a file with no `register_url=`, which
-    `psql` took as `-d <url>` before: `keyword=value` pairs and a database's
-    bare name are read too, the parameters are `PG_INDEX_URL_PARAMS`, the last
-    of one named twice wins, and any whole `connect_timeout` stands."""
+    whole number of at least 2 seconds. #160's own `url=` and `reader_url=` are
+    refused alike, keyword form and all (lane 3's ruling,
+    opensoft/openRepoTools#165 6747313608)."""
     text = url.strip()
-    params = PG_INDEX_URL_PARAMS if index else PG_URL_PARAMS
     prefix = next((p for p in ("postgresql://", "postgres://") if text.startswith(p)), "")
-    if index and not prefix and "://" not in text:
-        pairs = _pg_keyword_pairs(text, what) if "=" in text else [("dbname", text)]
-        return _pg_url_params(pairs, params, {}, what, index)
     if not prefix:
         raise Refusal(
             f"{what} is not a `postgresql://` URL. Every `psql` takes its connection "
             f"from `PG*` variables mapped from a URL's parts (SVC-2), never from a "
             f"connection string in its arguments")
+    password = f"{what} carries a password. {_PG_URL_SECRET}"
     rest = text[len(prefix):]
     env: dict = {}
     # THE USER: the first `@` before any `/`, where libpq looks for it.
@@ -472,7 +417,7 @@ def pg_url_env(url: str, what: str = "the URL", *, index: bool = False) -> dict:
     if at != -1 and (slash == -1 or at < slash):
         userinfo, rest = rest[:at], rest[at + 1:]
         if ":" in userinfo:
-            raise Refusal(f"{what} carries a password. {_PG_URL_SECRET}")
+            raise Refusal(password)
         user = _pg_url_decode(userinfo, what, "user")
         if user:
             env["PGUSER"] = user
@@ -519,48 +464,36 @@ def pg_url_env(url: str, what: str = "the URL", *, index: bool = False) -> dict:
             env["PGDATABASE"] = _pg_url_decode(database, what, "database")
     elif tail.startswith("?"):
         query = tail[1:]
+    if not re.fullmatch(r"[0-9,]*", env.get("PGPORT", "")):
+        raise Refusal(f"{what} names a port that is not a number, as a password with a `/` in "
+                      f"it reads. {_PG_URL_SECRET}")
     pieces = query.split("&") if query else []
     if pieces and pieces[-1] == "":
         pieces.pop()  # a trailing `&`, which libpq passes over
-    pairs = []
+    seen = set()
     for piece in pieces:
         if piece.count("=") != 1:
             raise Refusal(f"{what}: a query parameter is not one `name=value`")
         raw_name, raw_value = piece.split("=")
         name = _pg_url_decode(raw_name, what, "query")
-        pairs.append((name, _pg_url_decode(raw_value, what, f"`{name}=`" if name in params
-                                           else "query")))
-    return _pg_url_params(pairs, params, env, what, index)
-
-
-def _pg_url_params(pairs: list[tuple[str, str]], params: dict, env: dict, what: str,
-                   index: bool) -> dict:
-    """`pg_url_env`'s parameters, decoded, put on `env` by `params`, with the
-    checks that read the whole mapping."""
-    seen = set()
-    for name, value in pairs:
         if name == "password":
-            raise Refusal(f"{what} carries a password. {_PG_URL_SECRET}")
-        if name not in params:
+            raise Refusal(password)
+        if name not in PG_URL_PARAMS:
             named = (f"`{name}=`" if re.fullmatch(r"[a-z_]{1,40}", name)
                      else "a name that is not a libpq keyword")
             raise Refusal(
                 f"{what} carries the query parameter {named}, which no connection "
-                f"carries: only {', '.join(params)} map to `PG*` variables (SVC-2)")
-        if name in seen and not index:
+                f"carries: only {', '.join(PG_URL_PARAMS)} map to `PG*` variables (SVC-2)")
+        if name in seen:
             raise Refusal(f"{what} names `{name}=` twice")
         seen.add(name)
-        if value or not index:                      # to libpq, an empty value is none
-            env[params[name]] = value
-    if not re.fullmatch(r"[0-9,]*", env.get("PGPORT", "")):
-        raise Refusal(f"{what} names a port that is not a number, as a password with a `/` in "
-                      f"it reads. {_PG_URL_SECRET}")
+        env[PG_URL_PARAMS[name]] = _pg_url_decode(raw_value, what, f"`{name}=`")
     if "PGCONNECT_TIMEOUT" in env:
         raw = env["PGCONNECT_TIMEOUT"]
         if not re.fullmatch(r"\s*[+-]?[0-9]+\s*", raw):
             raise Refusal(f"{what} carries a `connect_timeout=` that is not a whole number "
                           f"of seconds")
-        if int(raw) < CONNECT_TIMEOUT_MIN and not index:
+        if int(raw) < CONNECT_TIMEOUT_MIN:
             # THE KEY AND THE MINIMUM, NEVER THE VALUE (lane 3's ruling,
             # opensoft/openRepoTools#165 6938005990; contracts/config.md section 4,
             # :119 and R14; exit-codes.md:57): a whole number under 2 may be a
@@ -685,8 +618,8 @@ def _check_register_connections(cfg: dict, path: str, named_store: str, mapped: 
             raise Refusal(f"`mode=primary` in {path} is refused: {'; and '.join(wrong)}")
     if not cfg["register_url"]:
         # #160'S FILE (US1): its `reader_url=` may name a TCP host with no TLS,
-        # and it loads as it always has, but for a URL parameter that has no
-        # `PG*` variable to travel as (`PG_INDEX_URL_PARAMS`).
+        # and it loads as it always has, but that its URLs are read by the one
+        # mapping (`pg_url_env`), as `load_config` has checked.
         return
     # THE REGISTER-WRITER PAIR, by the rule `PostgresStore` applies to `url=`:
     # a read never connects with the writer's credential.
@@ -711,8 +644,7 @@ def load_config() -> dict:
     `register_passfile=` or `render_key=` that is not a private regular file;
     and, where `register_url=` is set, R09's TLS refusal of it and of
     `reader_url=`. A file with no `register_url=` is #160's, and loads as it
-    always has, its URLs read as `psql -d` took them (`pg_url_env`'s `index`),
-    but for a parameter that has no `PG*` variable to travel as.
+    always has, but for a URL that `pg_url_env` refuses.
 
     While `RENDER_GIT_HALF` is False, `mode=primary` is refused as
     `PrimaryNotBuilt` (Q6(c), FR-003), after the file's own checks and each
@@ -785,8 +717,7 @@ def load_config() -> dict:
         # query parameter"): a URL SVC-2's mapping refuses is refused here, before
         # any command runs a `psql`, and never at a first connect.
         if cfg[key]:
-            mapped[key] = pg_url_env(cfg[key], f"`{key}=` in {path}",
-                                     index=not cfg["register_url"])
+            mapped[key] = pg_url_env(cfg[key], f"`{key}=` in {path}")
     named_store = cfg["store"]
     store = cfg["store"] or ("postgres" if cfg["url"] else "sqlite")
     if store not in ("sqlite", "postgres"):
@@ -2456,8 +2387,7 @@ class PostgresStore:
         # THE CONNECTION, MAPPED ONCE (Question 11; SVC-2): the variables every
         # `psql` this store runs connects with, refused here, before any `psql`,
         # where the URL cannot be mapped.
-        self.pg_env = pg_url_env(self.url, f"`{key}=` in {cfg.get('path') or 'the configuration'}",
-                                 index=not cfg.get("register_url"))
+        self.pg_env = pg_url_env(self.url, f"`{key}=` in {cfg.get('path') or 'the configuration'}")
         #: `c` (D9): the URL's `connect_timeout=`, else 2. A register path's
         #: `PGCONNECT_TIMEOUT`, and the connect bound in its client timer.
         self.connect_timeout = int(self.pg_env.get("PGCONNECT_TIMEOUT", CONNECT_TIMEOUT_DEFAULT))
@@ -2497,7 +2427,7 @@ class PostgresStore:
         env.update(self.pg_env)
         env["PGPASSFILE"] = self.passfile or _no_password_file()
         env.setdefault("PGCONNECT_TIMEOUT", self.INDEX_CONNECT_TIMEOUT)
-        env["PGAPPNAME"] = self.pg_env.get("PGAPPNAME", PROG)
+        env["PGAPPNAME"] = PROG
         return env
 
     def _run(self, script: str, *, timer: float | None = None,
