@@ -372,9 +372,12 @@ _PG_URL_SECRET = ("The secret lives only in the 0600 libpq password file, never 
 
 def pg_env_where(env: dict) -> str:
     """WHERE A CONNECTION GOES, as `status` prints it: its host, port and
-    database alone, out of `pg_url_env`'s parts, and never its URL's text."""
+    database alone, out of `pg_url_env`'s parts, and never its URL's text. An
+    IPv6 address is bracketed, so that its port can be told from it."""
+    host = ",".join(f"[{name}]" if ":" in name and not name.startswith("/") else name
+                    for name in env.get("PGHOST", "").split(","))
     port = env.get("PGPORT", "").strip(",")
-    return (f"{env.get('PGHOST') or '(default host)'}{':' + port if port else ''}"
+    return (f"{host or '(default host)'}{':' + port if port else ''}"
             f"/{env.get('PGDATABASE', '')}")
 
 
@@ -396,8 +399,9 @@ def pg_url_env(url: str, what: str = "the URL") -> dict:
 
     REFUSED, as `Refusal` (2), naming `what` and never printing the URL: a
     connection string of any other form; a password, in the user part or as
-    `password=`; a port that is not a number and a database with an `@` in it,
-    since a password with an unescaped `/` reads as both; a query parameter
+    `password=`; a port that is not a number, and an `@` anywhere after the
+    hosts, in the database or the query, since a password with an unescaped `/`
+    or `?` reads as all three; a query parameter
     outside the six, or one named twice; and a `connect_timeout` that is not a
     whole number of at least 2 seconds. #160's own `url=` and `reader_url=` are
     refused alike, keyword form and all (lane 3's ruling,
@@ -452,14 +456,18 @@ def pg_url_env(url: str, what: str = "the URL") -> dict:
         env["PGHOST"] = _pg_url_decode(",".join(hosts), what, "host")
     if ",".join(ports):
         env["PGPORT"] = _pg_url_decode(",".join(ports), what, "port")
+    # AN `@` AFTER THE HOSTS, looked for before the database is told from the
+    # query: a password may hold a `?` after its `/`, and the `@` that ends it
+    # then stands in a parameter's value, with its start read as the database.
+    tail, query = rest[i:], ""
+    if "@" in tail:
+        raise Refusal(f"{what} has an `@` after its host, as a password with a `/` in it "
+                      f"reads. {_PG_URL_SECRET}; in a database's name or a parameter's "
+                      f"value, write `%40`")
     # THE DATABASE, from the hosts' `/` to the query. An empty one is left
     # unset, as libpq leaves it.
-    tail, query = rest[i:], ""
     if tail.startswith("/"):
         database, _mark, query = tail[1:].partition("?")
-        if "@" in database:
-            raise Refusal(f"{what} has an `@` after its host, as a password with a `/` in it "
-                          f"reads. {_PG_URL_SECRET}; in a database's name, write `%40`")
         if database:
             env["PGDATABASE"] = _pg_url_decode(database, what, "database")
     elif tail.startswith("?"):
@@ -5179,10 +5187,12 @@ def _bootstrap(opts: dict) -> int:
             raise Refusal(
                 f"bootstrap: the schema lanes_index exists, and "
                 + (f"{owner} owns it" if not _register_flag(held) else
-                   f"{others} of its relations belong to another role")
-                + f", so {_REGISTER_INDEXER}, which url= logs in as, could not read or write "
-                f"the index (design.md §1.4). The bootstrap changes no existing object's "
-                f"owner. By hand, make {_REGISTER_INDEXER} the owner of the schema and of "
+                   "1 relation in it belongs to another role" if others == "1" else
+                   f"{others} relations in it belong to other roles")
+                + f", so {_REGISTER_INDEXER}, which url= logs in as, does not hold the owner's "
+                f"privileges on all of the index (design.md §1.4). The bootstrap changes no "
+                f"existing object's owner. By hand, make {_REGISTER_INDEXER} the owner of the "
+                f"schema and of "
                 f"everything in it (ALTER SCHEMA lanes_index OWNER TO {_REGISTER_INDEXER}, "
                 f"then ALTER TABLE, VIEW and SEQUENCE), then run it again"
                 + ("" if _REGISTER_INDEXER in probe["roles"] else
@@ -5842,8 +5852,10 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
     admin made, and for another grantor's it warns and succeeds. A membership
     that is still there is named with its grantor and the statement that ends
     it. The other steps still run, since each shuts something, and the exit is
-    69: a revoke is never called done while the login can write once it may log
-    in again."""
+    69: a revoke is never called done while the login is still a direct member
+    of its group, which a LOGIN given again would open. Only direct grants are
+    read: one the login reaches through another role, which this command never
+    makes, is not seen here."""
     states, groups = probe["logins"], parts["groups"]
     present = [(login, half) for login, half in logins if login in states]
     if not present:

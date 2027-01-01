@@ -1616,6 +1616,11 @@ NO_ECHO_REFUSALS = [
      2, "an `@` after its host"),
     ("R5-register_url-slash", f"register_url=postgresql://u:1/{CONFIG_SECRET}@h.invalid/d\n", 2,
      "an `@` after its host"),
+    # And with a `?` after that `/`: the `@` then stands in a parameter's value,
+    # and the password's start was read as the database (lane 3's review,
+    # opensoft/openRepoTools-code#89, comment 8276458745).
+    ("R5-url-slash-query", f"url=postgresql://u:/{CONFIG_SECRET}?sslmode=x@h.invalid/d\n", 2,
+     "an `@` after its host"),
     ("R5-url-port", f"url=postgresql://h.invalid:{CONFIG_SECRET}/d\n", 2,
      "a port that is not a number"),
     # #160's own URLs, in a file with no `register_url=`, are refused alike: the

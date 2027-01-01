@@ -132,13 +132,35 @@ def test_the_bootstrap_refuses_an_index_schema_the_indexer_cannot_use(engine):
     cluster.psql("ALTER SCHEMA lanes_index OWNER TO lanes_indexer;", dbname=DATABASE)
     proc = bench.bootstrap(*full)
     assert proc.returncode == 2, _said(proc)
-    assert "1 of its relations belong to another role" in proc.stderr, _said(proc)
+    assert "1 relation in it belongs to another role" in proc.stderr, _said(proc)
     cluster.psql("ALTER TABLE lanes_index.schema_version OWNER TO lanes_indexer;", dbname=DATABASE)
     proc = bench.bootstrap(*full)
     assert proc.returncode == 0, _said(proc)
     assert cluster.psql("SELECT has_schema_privilege('lanes_indexer', 'lanes_index', 'USAGE, CREATE'), "
                         "has_table_privilege('lanes_indexer', 'lanes_index.schema_version', 'INSERT');",
                         dbname=DATABASE).stdout.strip() == "t|t"
+
+
+def test_the_bootstrap_at_primary_passes_over_the_index_schemas_owner(engine):
+    """With the switch at `primary` the bootstrap verifies and changes nothing
+    (operations.md section 2.4), so who owns `lanes_index` is not refused. The
+    same owner, with the switch back at `files`, is."""
+    cluster, bench = engine
+    full = ("--admin-service", ADMIN, *BOOTSTRAP_INPUTS, "--no-passwords")
+    first = bench.bootstrap(*full)
+    assert first.returncode == 0, _said(first)
+    cluster.psql("CREATE ROLE old_indexer; ALTER SCHEMA lanes_index OWNER TO old_indexer; "
+                 "UPDATE lanes_register.register_switch SET mode = 'primary', "
+                 "marker_state = 'present', import_commit = repeat('a', 40), "
+                 "import_tree = repeat('b', 40), import_seq = 0, marker_seq = 1, "
+                 "marker_commit = repeat('c', 40) WHERE id = 1;", dbname=DATABASE)
+    proc = bench.bootstrap(*full)
+    assert proc.returncode == 0, _said(proc)
+    cluster.psql("UPDATE lanes_register.register_switch SET mode = 'files', "
+                 "marker_state = 'absent' WHERE id = 1;", dbname=DATABASE)
+    proc = bench.bootstrap(*full)
+    assert proc.returncode == 2, _said(proc)
+    assert "old_indexer owns it" in proc.stderr, _said(proc)
 
 
 def test_login_revoke_is_not_done_while_a_membership_stays(engine):
@@ -193,3 +215,15 @@ def test_status_names_the_host_port_and_database_alone(engine, tmp_path):
     assert "index: wiped - " in proc.stdout, _said(proc)       # it connected, and found no index yet
     where = f"store: postgres {cluster.root}:{pgcluster.PORT}/{DATABASE} (configuration: "
     assert where in proc.stdout, _said(proc)
+
+
+def test_status_brackets_an_ipv6_host(tmp_path):
+    """An IPv6 address is bracketed, so that its port can be told from it."""
+    bench = Bench(tmp_path)
+    conf = tmp_path / "lanes-index.conf"
+    conf.write_text("url=postgresql://u@[::1]:1/d\nreader_url=postgresql://u@[::1]:1/d\n",
+                    encoding="utf-8")
+    conf.chmod(0o600)
+    bench.env["LANES_INDEX_CONFIG"] = str(conf)
+    proc = bench.command("status", pty_run=False)
+    assert "store: postgres [::1]:1/d (configuration: " in proc.stdout, _said(proc)
