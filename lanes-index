@@ -5108,12 +5108,7 @@ def cmd_bootstrap(args: list[str]) -> int:
         note(f"REFUSED: {exc}")
         return EXIT_REFUSED
     except RegisterUnavailable as exc:
-        hint = (f" The step that makes {_REGISTER_INDEXER} may have committed before its "
-                f"password was printed: where a rerun says `role {_REGISTER_INDEXER}: "
-                f"unchanged`, `{PROG} login rotate --indexer` gives it a new one."
-                if opts.get("password_sent") else "")
-        note(f"bootstrap: the admin connection failed, or the database refused a step: {exc}"
-             + (f".{hint}" if hint else ""))
+        note(f"bootstrap: the admin connection failed, or the database refused a step: {exc}")
         return EXIT_UNAVAILABLE
 
 
@@ -5232,7 +5227,6 @@ def _bootstrap(opts: dict) -> int:
         def run_roles(script: str, variables: dict) -> None:
             _register_admin_psql(service, script + extra, variables, single_transaction=True)
 
-        opts["password_sent"] = bool(password)
         created = apply_register_roles(run_roles, probe["roles"])
         for role in names:
             _bootstrap_say(f"role {role}", role in created)
@@ -5242,10 +5236,6 @@ def _bootstrap(opts: dict) -> int:
                 f"0600 file, and name that file in passfile=")
             say(_register_pgpass_line(database, _REGISTER_INDEXER, password))
             sys.stdout.flush()
-            opts["password_sent"] = False
-        elif not opts["--no-passwords"]:
-            say(f"# no password line: {_REGISTER_INDEXER} existed already. `{PROG} login "
-                f"rotate --indexer` gives it a new one")
 
     if roles_only:
         _register_admin_psql(service, "".join(_register_roles_only_parts()), {"db": database},
@@ -5435,7 +5425,6 @@ _LOGIN_USAGE = f"""\
 {PROG} login add --dump-job --admin-service <service>
 {PROG} login rotate <engineer> --admin-service <service>
 {PROG} login rotate --dump-job --admin-service <service>
-{PROG} login rotate --indexer --admin-service <service>
 {PROG} login revoke <engineer> --admin-service <service>
 
 Makes, re-keys or revokes an engineer's two logins on the SQL register,
@@ -5456,8 +5445,6 @@ send it to the database only as a SCRAM verifier computed here.
   <engineer>   [a-z][a-z0-9_]{{0,40}}
   --dump-job   lanes_register_dump alone; store its password as the Key Vault
                secret the dump CronJob reads
-  --indexer    lanes_indexer alone, which bootstrap makes and whose password it
-               prints once; for rotate only
   --sslrootcert <path>
                the root file on the engineer's host, for add's URL lines;
                without it they read sslrootcert=<root file>
@@ -5583,7 +5570,7 @@ def _register_login_probe(service: str, logins: list[tuple[str, str]], *, url: b
     queries = [_register_admin_query(),
                f"SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname IN "
                f"({_register_names_sql([groups['w'], groups['r']])})"]
-    queries += [_register_login_query(login, groups.get(half, "")) for login, half in logins]
+    queries += [_register_login_query(login, groups[half]) for login, half in logins]
     if url:
         queries.append("SELECT :'HOST', :'PORT'")
     res = _register_reads(service, "probe", queries, command="login")
@@ -5634,8 +5621,7 @@ def _register_login_args(args: list[str]) -> dict | None:
     for arg in args:
         value = arg.partition("=")[2] if arg.startswith("--") and "=" in arg else arg
         _register_refuse_argument("an argument", value, command="login")
-    opts: dict = {"--admin-service": None, "--sslrootcert": None, "--dump-job": False,
-                  "--indexer": False}
+    opts: dict = {"--admin-service": None, "--sslrootcert": None, "--dump-job": False}
     words: list[str] = []
     i = 0
     while i < len(args):
@@ -5652,10 +5638,10 @@ def _register_login_args(args: list[str]) -> dict | None:
             if opts[name] is not None:
                 raise _RegisterUsage(f"login: {name} is given twice")
             opts[name] = value
-        elif arg in ("--dump-job", "--indexer"):
-            if opts[arg]:
-                raise _RegisterUsage(f"login: {arg} is given twice")
-            opts[arg] = True
+        elif arg == "--dump-job":
+            if opts["--dump-job"]:
+                raise _RegisterUsage("login: --dump-job is given twice")
+            opts["--dump-job"] = True
         elif arg.startswith("-"):
             shown = (f"'{arg}'" if re.fullmatch(r"--?[A-Za-z][A-Za-z-]{0,30}", arg)
                      else "that is not one of its flags")
@@ -5669,18 +5655,13 @@ def _register_login_args(args: list[str]) -> dict | None:
     if len(rest) > 1:
         raise _RegisterUsage(f"login {action} takes one engineer")
     engineer = rest[0] if rest else None
-    dump, indexer = opts["--dump-job"], opts["--indexer"]
-    if indexer and action != "rotate":
-        raise _RegisterUsage(f"login {action} takes no --indexer: bootstrap makes "
-                             f"{_REGISTER_INDEXER}, and this command only rotates it")
-    if indexer and (dump or engineer is not None):
-        raise _RegisterUsage("login rotate takes --indexer alone")
+    dump = opts["--dump-job"]
     if action == "revoke" and dump:
         raise _RegisterUsage("login revoke takes an engineer; the dump job's login is "
                              "rotated, never revoked, by this command")
     if action == "revoke" and engineer is None:
         raise _RegisterUsage("login revoke needs an engineer")
-    if not indexer and (engineer is None) == (not dump):
+    if (engineer is None) == (not dump):
         raise _RegisterUsage(f"login {action} needs an engineer or --dump-job, and not both")
     if opts["--sslrootcert"] is not None and (action != "add" or dump):
         raise _RegisterUsage("login: --sslrootcert is for the URL lines of login add "
@@ -5696,7 +5677,7 @@ def _register_login_args(args: list[str]) -> dict | None:
         raise Refusal("login: --sslrootcert is not an absolute path of letters, digits, '.', "
                       "'_', '-' and '/'. It names the root file on the engineer's host, never "
                       "`system`, which holds no private root (design.md §1.4, Y:2324)")
-    return {"action": action, "engineer": engineer, "dump": dump, "indexer": indexer,
+    return {"action": action, "engineer": engineer, "dump": dump,
             "service": opts["--admin-service"], "root": root}
 
 
@@ -5735,7 +5716,6 @@ def cmd_login(args: list[str]) -> int:
 def _login(opts: dict) -> int:
     action, engineer, dump, service = (opts["action"], opts["engineer"], opts["dump"],
                                        opts["service"])
-    indexer = opts["indexer"]
     if action in ("add", "rotate") and not sys.stdout.isatty():
         raise Refusal(f"login {action}: stdout is not a terminal. It prints a password only "
                       f"to a terminal, so that no transcript, log or pipe holds one: run it "
@@ -5745,8 +5725,6 @@ def _login(opts: dict) -> int:
     groups = parts["groups"]
     if dump:
         logins = [(_REGISTER_DUMP_LOGIN, "r")]
-    elif indexer:
-        logins = [(_REGISTER_INDEXER, "i")]     # in no group: bootstrap makes it
     else:
         logins = [(f"lanes_w_{engineer}", "w"), (f"lanes_r_{engineer}", "r")]
     probe = _register_login_probe(service, logins, url=(action == "add" and not dump))
@@ -5764,11 +5742,7 @@ def _login(opts: dict) -> int:
     for login, _half in logins:
         state = states.get(login)
         if action == "rotate" and state is None:
-            raise Refusal(f"login rotate: {login} does not exist; "
-                          f"`{'bootstrap' if indexer else 'login add'}` makes it")
-        if indexer and not state["can_login"]:
-            raise Refusal(f"login rotate: {login} cannot log in (NOLOGIN), so a new password "
-                          f"would open nothing: give it LOGIN by hand first")
+            raise Refusal(f"login rotate: {login} does not exist; `login add` makes it")
         if state is not None and not state["can_login"]:
             raise Refusal(f"login {action}: {login} exists and cannot log in: it was revoked, "
                           f"and a revoked login's name is not reused while the server's logs "
@@ -5824,9 +5798,6 @@ def _login(opts: dict) -> int:
         if dump:
             say(f"# {login}'s password-file line, printed once: store it as the Key Vault "
                 f"secret the dump CronJob reads (its password is the line's last field)")
-        elif indexer:
-            say(f"# {login}'s password-file line, printed once: put it alone in the 0600 file "
-                f"passfile= names")
         else:
             key = "register_passfile=" if half == "w" else "reader_passfile="
             say(f"# {login}'s password-file line, printed once: put it alone in a 0600 file "
@@ -5837,10 +5808,7 @@ def _login(opts: dict) -> int:
         say(f"# no password line: {' and '.join(login for login, _half in logins)} existed "
             f"already. `{PROG} login rotate {'--dump-job' if dump else engineer}` gives "
             f"{'it a new one' if dump else 'them new ones'}")
-    if indexer:
-        say(f"# until that file holds this line, the indexer's new connections fail at login "
-            f"(69): write it before the next sync")
-    elif action == "rotate" and not dump:
+    if action == "rotate" and not dump:
         say(f"# until {engineer}'s two password files hold these lines, that workstation's "
             f"new connections fail at login (69): write them before its lanes resume")
     if action == "add" and not dump:
