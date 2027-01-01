@@ -1789,11 +1789,15 @@ class TakeoverWrites:
         edits = created + [{"ord": len(created) + 1, "op": "append", "path": path, "new_text": text}]
         return path, edits, log, hold
 
-    def send(self, lane: str, verb: str, took: str = None) -> subprocess.CompletedProcess:
-        """`lane`'s line on `o1`, `took` the lane a TAKEOVER names (`None`: a comment's URL)."""
+    def send(self, lane: str, verb: str, took: str = None,
+             kind: str = "write") -> subprocess.CompletedProcess:
+        """`lane`'s line on `o1`, `took` the lane a TAKEOVER names (`None`: a comment's URL),
+        in a write of its own or in a stray commit's import."""
         path, edits, log, hold = self._line(lane, verb, took)
+        command, journal = {"write": ("claim", {"args_sha256": ARGS_SHA256}),
+                            "stray-import": ("import --single", {"git_commit": STEP6_STRAY_SHA})}[kind]
         proc = commit_call(self.db, self.head, entry(
-            "write", "claim", journal={"args_sha256": ARGS_SHA256}, edits=edits,
+            kind, command, journal=journal, edits=edits,
             files=[{"path": path, "present": True, "sha256": rendered(self.logs[path]),
                     "final_newline": True}], log_lines=[log], object_holds=[hold]))
         if proc.returncode == 0:
@@ -1866,14 +1870,20 @@ def test_a_lane_that_takes_an_object_back_holds_it(pg, lanes):
     assert r.marks()[lanes[-1].lower()] == lanes[0].lower(), r.marks()
 
 
-def test_a_second_taker_that_does_not_name_the_first_is_refused(pg):
-    """Two takers of one claim, the second naming the claim's lane and not the
-    first taker, which still holds: LR005, and nothing changes."""
+@pytest.mark.parametrize("kind", ["write", "stray-import"])
+@pytest.mark.parametrize("took", ["Lane-O", None], ids=["names-the-claim", "names-nobody"])
+def test_a_second_taker_that_does_not_name_the_first_is_refused(pg, kind, took):
+    """Two takers of one claim, the second naming the claim's lane, or nobody,
+    and not the first taker, which still holds: LR005, and nothing changes. A
+    stray commit that brings such a line is refused alike: only an `import`
+    of files that held two takers already marks them exempt."""
     r = TakeoverWrites(pg)
     r.write("Lane-O", "CLAIMED")
     r.write("Lane-P", "TAKEOVER")
+    if kind == "stray-import":                         # the divergence a stray's import clears
+        assert record_mirror_state(pg, "ws-stray", STEP6_STRAY_SHA, None).returncode == 0
     before = structured(pg)
-    proc = r.send("Lane-Q", "TAKEOVER", "Lane-O")
+    proc = r.send("Lane-Q", "TAKEOVER", took, kind=kind)
     assert "one_live_claim" in refused(proc, "LR005", "the second taker"), proc.stderr
     assert structured(pg) == before
     assert r.held() == ["lane-p"]
