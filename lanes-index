@@ -4698,8 +4698,8 @@ def _register_index_owner_query() -> str:
     """`lanes_index`, where it exists: its owner's name as SQL writes it,
     whether `lanes_indexer` holds its owner's privileges, and how many of its
     relations' owners' it does not. `CREATE SCHEMA IF NOT EXISTS` passes over
-    a schema that is there, whoever owns it, so one the indexer could not use
-    is refused before any write."""
+    a schema that is there, whoever owns it, so where either is missing the
+    bootstrap refuses before any write."""
     def held(owner: str) -> str:
         return (f"EXISTS (SELECT 1 FROM pg_catalog.pg_roles i "
                 f"WHERE i.rolname = {_pg_quote(_REGISTER_INDEXER)} "

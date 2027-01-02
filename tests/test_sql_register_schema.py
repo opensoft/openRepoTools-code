@@ -1882,10 +1882,10 @@ def test_a_second_taker_that_does_not_name_the_first_is_refused(pg, kind, took):
     r.write("Lane-P", "TAKEOVER")
     if kind == "stray-import":                         # the divergence a stray's import clears
         assert record_mirror_state(pg, "ws-stray", STEP6_STRAY_SHA, None).returncode == 0
-    before = structured(pg)
+    before = state(pg)                                 # every table: the journal, head and mirror too
     proc = r.send("Lane-Q", "TAKEOVER", took, kind=kind)
     assert "one_live_claim" in refused(proc, "LR005", "the second taker"), proc.stderr
-    assert structured(pg) == before
+    assert state(pg) == before
     assert r.held() == ["lane-p"]
 
 
