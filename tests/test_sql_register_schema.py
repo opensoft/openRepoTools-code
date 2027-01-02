@@ -1721,6 +1721,195 @@ def test_commit_write_derives_step_6s_deletes_so_the_tables_equal_the_imports_de
             f"for every lane holding o1, objects:lane-a and objects:lane-b, so the flip is reported")
 
 
+def takeover_mirror(takers: dict) -> tuple:
+    """A mirror whose Lane-O claims `o1`, and whose `takers` each take it over
+    from the lane they name (`None`: a comment's URL), with its rows."""
+    logs = {"lanes/log/Lane-O.md": [STEP6_CLAIM_O1]}
+    for lane, took in takers.items():
+        text, fields = step6_log("TAKEOVER", "o1", "2026-11-09T11:00:00Z")
+        if took:
+            text = text.replace(" o1 ", f" o1 \u2190 lane:{took} ")
+            fields = {**fields, "ref": "\u2190", "payload": f"lane:{took}"}
+        STEP6_FIELDS[text] = fields
+        logs[f"lanes/log/{lane}.md"] = [text]
+    return logs, step6_rows(logs)
+
+
+@pytest.mark.parametrize("case, takers, marks, exempt", [
+    ("a-chain", {"Lane-P": "Lane-O", "Lane-Q": "Lane-P"},
+     {"lane-o": "lane-q", "lane-p": "lane-q", "lane-q": None}, []),
+    ("a-chain-against-the-name-order", {"Lane-Q": "Lane-O", "Lane-P": "LANE-Q"},
+     {"lane-o": "lane-p", "lane-p": None, "lane-q": "lane-p"}, []),
+    ("two-takers-of-one-claim", {"Lane-P": None, "Lane-Q": "Lane-O"},
+     {"lane-o": "lane-p", "lane-p": None, "lane-q": None}, ["lane-p", "lane-q"]),
+    ("two-that-name-each-other", {"Lane-P": "Lane-Q", "Lane-Q": "Lane-P"},
+     {"lane-o": "lane-p", "lane-p": None, "lane-q": None}, ["lane-p", "lane-q"]),
+], ids=["a-chain", "a-chain-against-the-name-order", "two-takers-of-one-claim",
+        "two-that-name-each-other"])
+def test_an_import_reads_takeovers_as_superseded_by_does(pg, case, takers, marks, exempt):
+    """`superseded_by()` of `lanes-edit.sh` (opensoft/openRepoTools#74), on an
+    import, whose lines have no order of their own: a chain resolves to its
+    last taker, and two takers of one claim, or two that name each other, both
+    hold, so the import marks the pair exempt and is not refused by
+    `one_live_claim`."""
+    mirror, rows = takeover_mirror(takers)
+    committed(pg, head(pg), import_entry(mirror, **rows), f"the import of {case}")
+    holds = step6_holds_of(pg, "o1")
+    assert {lane: row["superseded_by"] for lane, row in holds.items()} == marks, holds
+    assert sorted(lane for lane, row in holds.items() if row["exempt"]) == exempt, holds
+    held = json.loads(sql(pg, f"SELECT json_agg(lane_key ORDER BY lane_key) FROM {SCHEMA}.holds "
+                              f"WHERE object = 'o1';"))
+    assert held == sorted(lane for lane, by in marks.items() if by is None), holds
+
+
+class TakeoverWrites:
+    """A register at `primary` whose lanes write lines on `o1`, one write each,
+    as `claim`, `claim --force` and `release` do."""
+
+    def __init__(self, db, lanes=("Lane-O", "Lane-P", "Lane-Q")) -> None:
+        self.db = db
+        self.rows = [f"| `{lane}` | x |" for lane in lanes]
+        self.logs: dict = {}
+        files = {"lanes/LANES.md": ["# Lanes"] + self.rows}
+        self.head = bring_to_primary(db, files, lanes=step6_rows(files)["lanes"])
+
+    def _line(self, lane: str, verb: str, took: str = None, obj: str = "o1") -> tuple:
+        path, minute = f"lanes/log/{lane}.md", 10 + self.head
+        utc = f"2026-11-09T11:{minute:02d}:00Z"
+        text = f"{verb} {EM_DASH} {obj}" + (f" \u2190 lane:{took}" if took else "") + f" {EM_DASH} {utc}"
+        created = [] if path in self.logs else [{"ord": 1, "op": "create", "path": path}]
+        lines = self.logs.setdefault(path, [])
+        lines.append(text)
+        log = {"path": path, "line_no": len(lines), "raw": text, "lane": lane, "verb": verb,
+               "workstation": WS, "utc": utc, "utc_ts": utc, "object": obj, "unreadable": False,
+               "ref": "\u2190" if took else "", "payload": f"lane:{took}" if took else ""}
+        hold = {"object": obj, "lane_key": lane.lower(), "lane": lane, "verb": verb, "utc_ts": utc,
+                "file": path, "ordinal": len(lines),
+                "spellings": [obj] if verb in ("CLAIMED", "TAKEOVER") else None}
+        edits = created + [{"ord": len(created) + 1, "op": "append", "path": path, "new_text": text}]
+        return path, edits, log, hold
+
+    def send(self, lane: str, verb: str, took: str = None,
+             kind: str = "write") -> subprocess.CompletedProcess:
+        """`lane`'s line on `o1`, `took` the lane a TAKEOVER names (`None`: a comment's URL),
+        in a write of its own or in a stray commit's import."""
+        path, edits, log, hold = self._line(lane, verb, took)
+        command, journal = {"write": ("claim", {"args_sha256": ARGS_SHA256}),
+                            "stray-import": ("import --single", {"git_commit": STEP6_STRAY_SHA})}[kind]
+        proc = commit_call(self.db, self.head, entry(
+            kind, command, journal=journal, edits=edits,
+            files=[{"path": path, "present": True, "sha256": rendered(self.logs[path]),
+                    "final_newline": True}], log_lines=[log], object_holds=[hold]))
+        if proc.returncode == 0:
+            self.head += 1
+        return proc
+
+    def write(self, lane: str, verb: str, took: str = None) -> None:
+        proc = self.send(lane, verb, took)
+        assert proc.returncode == 0, f"{lane}'s {verb} was refused: {proc.stderr.strip()}"
+
+    def rename(self, old: str, new: str) -> None:
+        """`rename-lane`: the row, the log and the alias, with every hold of the log."""
+        was, now = f"lanes/log/{old}.md", f"lanes/log/{new}.md"
+        line_no = self.rows.index(f"| `{old}` | x |") + 2
+        row = f"| `{new}` | x |"
+        held = [h for h in step6_holds_of(self.db, "o1").values() if h["file"] == was]
+        self.logs[now] = self.logs.pop(was)
+        self.rows[line_no - 2] = row
+        committed(self.db, self.head, entry(
+            "write", "rename-lane", journal={"args_sha256": ARGS_SHA256},
+            edits=[{"ord": 1, "op": "replace", "path": "lanes/LANES.md", "line_no": line_no,
+                    "old_sha256": line_sha(f"| `{old}` | x |"), "new_text": row},
+                   {"ord": 2, "op": "rename", "path": was, "to_path": now}],
+            files=[{"path": "lanes/LANES.md", "present": True, "final_newline": True,
+                    "sha256": rendered(["# Lanes"] + self.rows)},
+                   {"path": now, "present": True, "sha256": rendered(self.logs[now]),
+                    "final_newline": True}, {"path": was, "present": False}],
+            lanes=[{"path": "lanes/LANES.md", "line_no": line_no, "raw": row, "lane": new,
+                    "lane_key": new.lower(), "aliases": [old], "archived": False, "owner": None}],
+            object_holds=[{**{k: h[k] for k in ("object", "verb", "utc_ts", "ordinal", "spellings")},
+                           "lane": new, "lane_key": new.lower(), "file": now} for h in held]),
+            f"the rename of {old}")
+        self.head += 1
+
+    def marks(self) -> dict:
+        return {lane: row["superseded_by"] for lane, row in step6_holds_of(self.db, "o1").items()}
+
+    def held(self) -> list:
+        return json.loads(sql(self.db, f"SELECT coalesce(json_agg(lane_key ORDER BY lane_key), '[]') "
+                                       f"FROM {SCHEMA}.holds WHERE object = 'o1';"))
+
+
+def test_a_chain_of_takeovers_leaves_its_last_taker_holding(pg):
+    """opensoft/openRepoTools#74 on the register: Lane-O claims, Lane-P takes
+    over from it, and Lane-Q takes over from Lane-P. Lane-Q holds, both other
+    rows name it, and another lane's claim is refused."""
+    r = TakeoverWrites(pg, ("Lane-O", "Lane-P", "Lane-Q", "Lane-S"))
+    r.write("Lane-O", "CLAIMED")
+    r.write("Lane-P", "TAKEOVER", "Lane-O")
+    assert (r.marks(), r.held()) == ({"lane-o": "lane-p", "lane-p": None}, ["lane-p"])
+    r.write("Lane-Q", "TAKEOVER", "Lane-P")
+    assert (r.marks(), r.held()) == (
+        {"lane-o": "lane-q", "lane-p": "lane-q", "lane-q": None}, ["lane-q"])
+    refused(r.send("Lane-S", "TAKEOVER"), "LR005", "a takeover that names nobody, over the holder")
+
+
+@pytest.mark.parametrize("lanes", [("Lane-O", "Lane-P"), ("Lane-O", "Lane-P", "Lane-Q")],
+                         ids=["two-lanes", "three-lanes"])
+def test_a_lane_that_takes_an_object_back_holds_it(pg, lanes):
+    """Each lane takes the object from the one before it, and the first then
+    takes it back, so every TAKEOVER is named by another. The register knows
+    the order they were written in, as two log files do not: the last holds."""
+    r = TakeoverWrites(pg)
+    r.write(lanes[0], "TAKEOVER")
+    for took, lane in zip(lanes, lanes[1:]):
+        r.write(lane, "TAKEOVER", took)
+        assert r.held() == [lane.lower()], r.marks()
+    r.write(lanes[0], "TAKEOVER", lanes[-1])
+    assert r.held() == [lanes[0].lower()], r.marks()
+    assert r.marks()[lanes[-1].lower()] == lanes[0].lower(), r.marks()
+
+
+@pytest.mark.parametrize("kind", ["write", "stray-import"])
+@pytest.mark.parametrize("took", ["Lane-O", None], ids=["names-the-claim", "names-nobody"])
+def test_a_second_taker_that_does_not_name_the_first_is_refused(pg, kind, took):
+    """Two takers of one claim, the second naming the claim's lane, or nobody,
+    and not the first taker, which still holds: LR005, and nothing changes. A
+    stray commit that brings such a line is refused alike: only an `import`
+    of files that held two takers already marks them exempt."""
+    r = TakeoverWrites(pg)
+    r.write("Lane-O", "CLAIMED")
+    r.write("Lane-P", "TAKEOVER")
+    if kind == "stray-import":                         # the divergence a stray's import clears
+        assert record_mirror_state(pg, "ws-stray", STEP6_STRAY_SHA, None).returncode == 0
+    before = state(pg)                                 # every table: the journal, head and mirror too
+    proc = r.send("Lane-Q", "TAKEOVER", took, kind=kind)
+    assert "one_live_claim" in refused(proc, "LR005", "the second taker"), proc.stderr
+    assert state(pg) == before
+    assert r.held() == ["lane-p"]
+
+
+def test_a_taker_releases_the_object_it_took(pg):
+    """Lane-P's RELEASED ends its TAKEOVER, so Lane-O's CLAIMED stands again,
+    as the files read it. No two live claims are left, so the write commits."""
+    r = TakeoverWrites(pg)
+    r.write("Lane-O", "CLAIMED")
+    r.write("Lane-P", "TAKEOVER", "Lane-O")
+    r.write("Lane-P", "RELEASED")
+    assert (r.marks(), r.held()) == ({"lane-o": None, "lane-p": None}, ["lane-o"])
+
+
+def test_a_renamed_lanes_takeover_stays_displaced(pg):
+    """Lane-Q took the object from Lane-P, which is then renamed: Lane-Q's line
+    names its old name, now one of its row's aliases, so Lane-Q still holds the
+    object alone and the rename commits."""
+    r = TakeoverWrites(pg)
+    r.write("Lane-P", "TAKEOVER")
+    r.write("Lane-Q", "TAKEOVER", "Lane-P")
+    r.rename("Lane-P", "Lane-R")
+    assert (r.marks(), r.held()) == ({"lane-r": "lane-q", "lane-q": None}, ["lane-q"])
+
+
 # =================================================================== T231: AT-SET, AT-SPL, AT-LR4
 #: T231 (R1's M3; FR-059): AT-SET, AT-SPL and AT-LR4 in phase N, each case on
 #: lane 1's code alone. Its readings are in each function's docstring; the

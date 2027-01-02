@@ -1607,6 +1607,27 @@ NO_ECHO_REFUSALS = [
     ("R5-query-password",
      f"register_url=postgresql://u@h.invalid/d?password={CONFIG_SECRET}\n", 2,
      "carries a password"),
+    # A password with an unescaped `/`: libpq reads its start as the port and
+    # the rest, `@` and all, as the database, which `status` printed.
+    ("R5-url-slash", f"url=postgresql://u:123/{CONFIG_SECRET}@h.invalid/d\n", 2,
+     "an `@` after its host"),
+    ("R5-reader_url-slash",
+     f"url=postgresql://u@h.invalid/d\nreader_url=postgresql://u:{CONFIG_SECRET}/x@h.invalid/d\n",
+     2, "an `@` after its host"),
+    ("R5-register_url-slash", f"register_url=postgresql://u:1/{CONFIG_SECRET}@h.invalid/d\n", 2,
+     "an `@` after its host"),
+    # And with a `?` after that `/`: the `@` then stands in a parameter's value,
+    # and the password's start was read as the database (lane 3's review,
+    # opensoft/openRepoTools-code#89, comment 8276458745).
+    ("R5-url-slash-query", f"url=postgresql://u:/{CONFIG_SECRET}?sslmode=x@h.invalid/d\n", 2,
+     "an `@` after its host"),
+    ("R5-url-port", f"url=postgresql://h.invalid:{CONFIG_SECRET}/d\n", 2,
+     "a port that is not a number"),
+    # #160's own URLs, in a file with no `register_url=`, are refused alike: the
+    # keyword form, whose refusal names the form it expects, and a parameter
+    # outside the six (lane 3's ruling, opensoft/openRepoTools#165 6747313608).
+    ("R5-url-keyword-form", f"url=host=h.invalid dbname={CONFIG_SECRET}\n", 2,
+     "is not a `postgresql://` URL"),
     ("R7-mode", f"mode={CONFIG_URI}\n", 2, "`mode=`"),
     ("R10-no-reader",
      f"register_url=postgresql://u@h.invalid/d\nregister_label={CONFIG_SECRET}\n", 2,
@@ -1619,6 +1640,8 @@ NO_ECHO_REFUSALS = [
      "a name that is not a libpq keyword"),
     ("R13-parameter-value",
      f"register_url=postgresql://u@h.invalid/d?application_name={CONFIG_SECRET}\n", 2,
+     "`application_name=`"),
+    ("R13-index-parameter", f"url=postgresql://u@h.invalid/d?application_name={CONFIG_SECRET}\n", 2,
      "`application_name=`"),
     ("R14-connect_timeout",
      f"register_url=postgresql://u@h.invalid/d?connect_timeout={CONFIG_SECRET}\n", 2,

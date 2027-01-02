@@ -365,6 +365,22 @@ def _pg_url_decode(text: str, what: str, part: str) -> str:
         raise Refusal(f"{what}: its {part} does not decode as UTF-8")
 
 
+#: Why every refusal of a secret in a URL gives (Amendment 14(c)).
+_PG_URL_SECRET = ("The secret lives only in the 0600 libpq password file, never in a URL a "
+                  "command line or a log can show")
+
+
+def pg_env_where(env: dict) -> str:
+    """WHERE A CONNECTION GOES, as `status` prints it: its host, port and
+    database alone, out of `pg_url_env`'s parts, and never its URL's text. An
+    IPv6 address is bracketed, so that its port can be told from it."""
+    host = ",".join(f"[{name}]" if ":" in name and not name.startswith("/") else name
+                    for name in env.get("PGHOST", "").split(","))
+    port = env.get("PGPORT", "").strip(",")
+    return (f"{host or '(default host)'}{':' + port if port else ''}"
+            f"/{env.get('PGDATABASE', '')}")
+
+
 def pg_url_env(url: str, what: str = "the URL") -> dict:
     """THE ONE MAPPING from a configured URL to the `PG*` variables of the
     `psql` child that connects with it (Question 11; SVC-2, design
@@ -383,8 +399,13 @@ def pg_url_env(url: str, what: str = "the URL") -> dict:
 
     REFUSED, as `Refusal` (2), naming `what` and never printing the URL: a
     connection string of any other form; a password, in the user part or as
-    `password=`; a query parameter outside the six, or one named twice; and a
-    `connect_timeout` that is not a whole number of at least 2 seconds."""
+    `password=`; a port that is not a number, and an `@` anywhere after the
+    hosts, in the database or the query, since a password with an unescaped `/`
+    or `?` reads as all three; a query parameter
+    outside the six, or one named twice; and a `connect_timeout` that is not a
+    whole number of at least 2 seconds. #160's own `url=` and `reader_url=` are
+    refused alike, keyword form and all (lane 3's ruling,
+    opensoft/openRepoTools#165 6747313608)."""
     text = url.strip()
     prefix = next((p for p in ("postgresql://", "postgres://") if text.startswith(p)), "")
     if not prefix:
@@ -392,8 +413,7 @@ def pg_url_env(url: str, what: str = "the URL") -> dict:
             f"{what} is not a `postgresql://` URL. Every `psql` takes its connection "
             f"from `PG*` variables mapped from a URL's parts (SVC-2), never from a "
             f"connection string in its arguments")
-    password = (f"{what} carries a password. The secret lives only in the 0600 libpq "
-                f"password file, never in a URL a command line or a log can show")
+    password = f"{what} carries a password. {_PG_URL_SECRET}"
     rest = text[len(prefix):]
     env: dict = {}
     # THE USER: the first `@` before any `/`, where libpq looks for it.
@@ -436,15 +456,25 @@ def pg_url_env(url: str, what: str = "the URL") -> dict:
         env["PGHOST"] = _pg_url_decode(",".join(hosts), what, "host")
     if ",".join(ports):
         env["PGPORT"] = _pg_url_decode(",".join(ports), what, "port")
+    # AN `@` AFTER THE HOSTS, looked for before the database is told from the
+    # query: a password may hold a `?` after its `/`, and the `@` that ends it
+    # then stands in a parameter's value, with its start read as the database.
+    tail, query = rest[i:], ""
+    if "@" in tail:
+        raise Refusal(f"{what} has an `@` after its host, as a password with a `/` in it "
+                      f"reads. {_PG_URL_SECRET}; in a database's name or a parameter's "
+                      f"value, write `%40`")
     # THE DATABASE, from the hosts' `/` to the query. An empty one is left
     # unset, as libpq leaves it.
-    tail, query = rest[i:], ""
     if tail.startswith("/"):
         database, _mark, query = tail[1:].partition("?")
         if database:
             env["PGDATABASE"] = _pg_url_decode(database, what, "database")
     elif tail.startswith("?"):
         query = tail[1:]
+    if not re.fullmatch(r"[0-9,]*", env.get("PGPORT", "")):
+        raise Refusal(f"{what} names a port that is not a number, as a password with a `/` in "
+                      f"it reads. {_PG_URL_SECRET}")
     pieces = query.split("&") if query else []
     if pieces and pieces[-1] == "":
         pieces.pop()  # a trailing `&`, which libpq passes over
@@ -596,7 +626,8 @@ def _check_register_connections(cfg: dict, path: str, named_store: str, mapped: 
             raise Refusal(f"`mode=primary` in {path} is refused: {'; and '.join(wrong)}")
     if not cfg["register_url"]:
         # #160'S FILE (US1): its `reader_url=` may name a TCP host with no TLS,
-        # and it loads as it always has.
+        # and it loads as it always has, but that its URLs are read by the one
+        # mapping (`pg_url_env`), as `load_config` has checked.
         return
     # THE REGISTER-WRITER PAIR, by the rule `PostgresStore` applies to `url=`:
     # a read never connects with the writer's credential.
@@ -621,7 +652,7 @@ def load_config() -> dict:
     `register_passfile=` or `render_key=` that is not a private regular file;
     and, where `register_url=` is set, R09's TLS refusal of it and of
     `reader_url=`. A file with no `register_url=` is #160's, and loads as it
-    always has.
+    always has, but for a URL that `pg_url_env` refuses.
 
     While `RENDER_GIT_HALF` is False, `mode=primary` is refused as
     `PrimaryNotBuilt` (Q6(c), FR-003), after the file's own checks and each
@@ -2372,7 +2403,7 @@ class PostgresStore:
         #: endpoint resolves to, default 1; libpq tries `c` on each in turn.
         self.addresses = int(cfg.get("register_addresses") or 1) if self.register else 1
         self.label = "postgres"
-        self.where = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", self.url).split("?", 1)[0]
+        self.where = pg_env_where(self.pg_env)
         self.psql = shutil.which("psql") or ""
 
     def _env(self, *, register: bool = False, options: str | None = None) -> dict:
@@ -3057,7 +3088,7 @@ CREATE TABLE object_holds (                    -- each lane's LAST line per obje
   utc_ts        timestamptz,
   file          text    COLLATE "C" NOT NULL,
   ordinal       integer NOT NULL,
-  superseded_by text,                          -- another lane whose last line on it is TAKEOVER
+  superseded_by text,                          -- the lane whose TAKEOVER displaced it (commit_write, 7)
   spellings     text[],                        -- D19, a live claim's: as typed, canonical key, the writer's aliases
   exempt        boolean NOT NULL DEFAULT false, -- set only by an import, on a pair already at C
   seq           bigint  NOT NULL REFERENCES journal (seq),
@@ -3275,6 +3306,7 @@ DECLARE
   v_wmode text;                                 -- written_mode and mode of the rows written
   v_holds jsonb := coalesce(p_entry -> 'object_holds', '[]');
   v_gone  text[] := '{}';                       -- case 6a: the objects whose holds step 6 deleted
+  v_marks jsonb;                                -- step 7's superseded_by for each touched hold
   v_imp   journal;
   v_prior jsonb;                                -- the restore form's: what its cutover replaces
   v_line  doc_lines;
@@ -3605,43 +3637,83 @@ SELECT v_seq, nullif(v_head, -1), p_write_id, e.*, p_entry -> 'act' ->> 'id'  --
     utc_ts = EXCLUDED.utc_ts, session = EXCLUDED.session, for_lane = EXCLUDED.for_lane,
     raw = EXCLUDED.raw, seq = EXCLUDED.seq, mode = EXCLUDED.mode,
     workstation = EXCLUDED.workstation, repo_spellings = EXCLUDED.repo_spellings;
-  -- superseded_by, #160's rule (code/lanes-index:1013-1036): a lane's state on an object is
-  -- its own last line on it, and another lane whose own last line on it is a TAKEOVER
-  -- supersedes it. The stored rows of each touched object are re-marked first, against the
-  -- incoming rows, so no transient pair of live claims trips one_live_claim. An object whose
-  -- hold step 6 deleted is touched though the entry sends no hold on it (case 6a; lane 3's
-  -- ruling, #165 6771318480). A re-mark stamps no seq or mode, so D19 never takes such a row
-  -- for this entry's own claim, and an exempt row keeps its files mode.
+  -- superseded_by, by superseded_by()'s rule in code/lanes-edit.sh (opensoft/openRepoTools#74):
+  -- a lane's state on an object is its own last line on it, and
+  --   - a TAKEOVER is displaced only by another lane's TAKEOVER that names it (`<- lane:<x>`, x
+  --     its name or, after a rename, its old one), so a chain resolves to its last taker;
+  --   - any other verb is displaced by any other lane's TAKEOVER, and the taker named is one
+  --     that nothing displaces, where there is one.
+  -- Two that name each other are read by their lines' seq, which the log files do not have: the
+  -- later write holds. At one seq, an import's, nothing says which came last, so both hold, as
+  -- in the shell. Two takers that do not name each other both hold too: a second such write is
+  -- LR005, and an import marks them exempt, since they were at C already.
+  -- An object whose hold step 6 deleted is touched though the entry sends no hold on it (case
+  -- 6a; lane 3's ruling, #165 6771318480). A re-mark stamps no seq or mode, so D19 never takes
+  -- such a row for this entry's own claim, and an exempt row keeps its files mode.
+  v_gone := v_gone || ARRAY(SELECT i.object FROM jsonb_to_recordset(v_holds) AS i(object text));
+  WITH e AS (                                   -- each lane's last line on a touched object
+    SELECT i.object, i.lane_key, i.verb, i.file, i.ordinal
+    FROM jsonb_to_recordset(v_holds) AS i(object text, lane_key text, verb text, file text,
+                                          ordinal integer)
+    UNION ALL
+    SELECT s.object, s.lane_key, s.verb, s.file, s.ordinal FROM object_holds s
+    WHERE s.object = ANY (v_gone)
+      AND NOT v_holds @> jsonb_build_array(jsonb_build_object('object', s.object,
+                                                              'lane_key', s.lane_key))),
+  t AS (                                        -- the TAKEOVERs: the lane each names, its seq
+    SELECT e.object, e.lane_key, coalesce(l.seq, -1) AS seq,
+           CASE WHEN l.ref = '←' AND l.payload LIKE 'lane:%'
+                THEN lower(substr(l.payload, 6) COLLATE "C") END AS names
+    FROM e LEFT JOIN log_lines l ON l.file = e.file AND l.ordinal = e.ordinal
+    WHERE e.verb = 'TAKEOVER'),
+  n AS (                                        -- lane_key's TAKEOVER, and one that names it
+    SELECT o.object, o.lane_key, o.seq, t.lane_key AS taker, t.seq AS taker_seq
+    FROM t JOIN t o ON o.object = t.object AND o.lane_key <> t.lane_key
+    WHERE t.names = o.lane_key
+       OR EXISTS (SELECT 1 FROM lanes a, jsonb_array_elements_text(
+                    CASE jsonb_typeof(a.aliases) WHEN 'array' THEN a.aliases ELSE '[]' END) w
+                  WHERE a.lane_key = o.lane_key AND lower(w COLLATE "C") = t.names)),
+  d AS (                                        -- the displaced ones
+    SELECT n.object, n.lane_key, min(n.taker) AS taker FROM n
+    WHERE n.taker_seq > n.seq
+       OR (n.taker_seq = n.seq AND NOT EXISTS (
+             SELECT 1 FROM n b WHERE b.object = n.object AND b.lane_key = n.taker
+                                 AND b.taker = n.lane_key))
+    GROUP BY n.object, n.lane_key),
+  h AS (                                        -- the TAKEOVERs that hold
+    SELECT t.object, min(t.lane_key) AS taker, count(*) AS live FROM t
+    WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.object = t.object AND d.lane_key = t.lane_key)
+    GROUP BY t.object)
+  SELECT coalesce(jsonb_agg(jsonb_build_object('object', e.object, 'lane_key', e.lane_key,
+           'by', CASE WHEN e.verb = 'TAKEOVER' THEN d.taker
+                      ELSE coalesce(h.taker, (SELECT min(t.lane_key) FROM t
+                                              WHERE t.object = e.object)) END,
+           'shared', e.verb = 'TAKEOVER' AND d.taker IS NULL AND h.live > 1)), '[]')
+  INTO v_marks
+  FROM e LEFT JOIN d ON d.object = e.object AND d.lane_key = e.lane_key
+         LEFT JOIN h ON h.object = e.object;
+  -- The touched rows are parked first, each superseded by itself, then the incoming rows are
+  -- written and the stored ones re-marked, so no transient pair of live claims trips
+  -- one_live_claim: a pair that trips it is one the write would leave.
   BEGIN                                         -- a 23505 on one_live_claim is LR005
-  UPDATE object_holds h SET superseded_by = (
-    SELECT min(e.lane_key) FROM (
-      SELECT i.object, i.lane_key, i.verb
-      FROM jsonb_to_recordset(v_holds) AS i(object text, lane_key text, verb text)
-      UNION ALL
-      SELECT s.object, s.lane_key, s.verb FROM object_holds s
-      WHERE NOT v_holds @> jsonb_build_array(jsonb_build_object('object', s.object,
-                                                                'lane_key', s.lane_key))) e
-    WHERE e.object = h.object AND e.lane_key <> h.lane_key AND e.verb = 'TAKEOVER')
-  WHERE v_holds @> jsonb_build_array(jsonb_build_object('object', h.object))
-     OR h.object = ANY (v_gone);
+  UPDATE object_holds SET superseded_by = lane_key WHERE object = ANY (v_gone);
   INSERT INTO object_holds (object, lane_key, lane, verb, utc_ts, file, ordinal, superseded_by,
                             spellings, exempt, seq, mode)
-  SELECT x.object, x.lane_key, x.lane, x.verb, x.utc_ts, x.file, x.ordinal,
-         (SELECT min(e.lane_key) FROM (
-            SELECT i.object, i.lane_key, i.verb
-            FROM jsonb_to_recordset(v_holds) AS i(object text, lane_key text, verb text)
-            UNION ALL
-            SELECT s.object, s.lane_key, s.verb FROM object_holds s
-            WHERE NOT v_holds @> jsonb_build_array(jsonb_build_object('object', s.object,
-                                                                      'lane_key', s.lane_key))) e
-          WHERE e.object = x.object AND e.lane_key <> x.lane_key AND e.verb = 'TAKEOVER'),
-         x.spellings, v_kind = 'import' AND coalesce(x.exempt, false), v_seq, v_wmode
+  SELECT x.object, x.lane_key, x.lane, x.verb, x.utc_ts, x.file, x.ordinal, m.by,
+         x.spellings, v_kind = 'import' AND (coalesce(x.exempt, false) OR coalesce(m.shared, false)),
+         v_seq, v_wmode
   FROM jsonb_to_recordset(v_holds) AS x(object text, lane_key text, lane text, verb text,
        utc_ts timestamptz, file text, ordinal integer, spellings text[], exempt boolean)
+  LEFT JOIN jsonb_to_recordset(v_marks) AS m(object text, lane_key text, by text, shared boolean)
+    ON m.object = x.object AND m.lane_key = x.lane_key
   ON CONFLICT (object, lane_key) DO UPDATE SET lane = EXCLUDED.lane, verb = EXCLUDED.verb,
     utc_ts = EXCLUDED.utc_ts, file = EXCLUDED.file, ordinal = EXCLUDED.ordinal,
     superseded_by = EXCLUDED.superseded_by, spellings = EXCLUDED.spellings,
     exempt = EXCLUDED.exempt, seq = EXCLUDED.seq, mode = EXCLUDED.mode;
+  UPDATE object_holds s SET superseded_by = m.by
+  FROM jsonb_to_recordset(v_marks) AS m(object text, lane_key text, by text)
+  WHERE s.object = ANY (v_gone) AND s.object = m.object AND s.lane_key = m.lane_key
+    AND s.superseded_by IS DISTINCT FROM m.by;
   EXCEPTION WHEN unique_violation THEN
     GET STACKED DIAGNOSTICS v_con = CONSTRAINT_NAME, v_det = PG_EXCEPTION_DETAIL;
     IF v_con = 'one_live_claim' THEN
@@ -4622,6 +4694,23 @@ def _register_indexer_login_query() -> str:
             f"WHERE rolname = {_pg_quote(_REGISTER_INDEXER)}")
 
 
+def _register_index_owner_query() -> str:
+    """`lanes_index`, where it exists: its owner's name as SQL writes it,
+    whether `lanes_indexer` holds its owner's privileges, and how many of its
+    relations' owners' it does not. `CREATE SCHEMA IF NOT EXISTS` passes over
+    a schema that is there, whoever owns it, so where either is missing the
+    bootstrap refuses before any write."""
+    def held(owner: str) -> str:
+        return (f"EXISTS (SELECT 1 FROM pg_catalog.pg_roles i "
+                f"WHERE i.rolname = {_pg_quote(_REGISTER_INDEXER)} "
+                f"AND pg_catalog.pg_has_role(i.oid, {owner}, 'USAGE'))")
+    return (f"SELECT quote_ident(pg_catalog.pg_get_userbyid(n.nspowner)::text), "
+            f"{held('n.nspowner')}, (SELECT count(*) FROM pg_catalog.pg_class c "
+            f"WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') "
+            f"AND NOT {held('c.relowner')}) "
+            f"FROM pg_catalog.pg_namespace n WHERE n.nspname = 'lanes_index'")
+
+
 def _register_states_query() -> str:
     """THE STATES §1.4'S STATEMENTS LEAVE, each true where it already stands:
     PUBLIC holds no privilege on the database; the two groups and the indexer
@@ -4842,7 +4931,8 @@ def _register_probe(service: str, schema: str) -> dict:
                _register_schema_query(schema),
                _register_states_query(),
                _register_fingerprint_query(schema),
-               _register_indexer_login_query()] + _register_scope_queries(schema)
+               _register_indexer_login_query(),
+               _register_index_owner_query()] + _register_scope_queries(schema)
     res = _register_reads(service, "probe", queries)
     admin = _register_one_row(res[0], 6, "the admin")
     schema_rows = res[2]
@@ -4858,7 +4948,9 @@ def _register_probe(service: str, schema: str) -> dict:
         "fingerprint": _register_one_row(res[4], 1, "the privileges' digest")[0],
         "indexer_login": None if not res[5] else _register_flag(
             _register_one_row(res[5], 1, "the indexer's LOGIN")[0]),
-        "scope": [row for rows in res[6:] for row in rows],
+        "index_owner": None if not res[6] else _register_one_row(
+            res[6], 3, "the owner of lanes_index"),
+        "scope": [row for rows in res[7:] for row in rows],
     }
 
 
@@ -5089,6 +5181,22 @@ def _bootstrap(opts: dict) -> int:
     plan = [] if roles_only else register_migration_plan(
         None if state is None else state["version"])
     primary = state is not None and state["mode"] == "primary"
+    if probe["index_owner"] is not None and not roles_only and not primary:
+        owner, held, others = probe["index_owner"]
+        if not _register_flag(held) or others != "0":
+            raise Refusal(
+                f"bootstrap: the schema lanes_index exists, and "
+                + (f"{owner} owns it" if not _register_flag(held) else
+                   "1 relation in it belongs to another role" if others == "1" else
+                   f"{others} relations in it belong to other roles")
+                + f", so {_REGISTER_INDEXER}, which url= logs in as, does not hold the owner's "
+                f"privileges on all of the index (design.md §1.4). The bootstrap changes no "
+                f"existing object's owner. By hand, make {_REGISTER_INDEXER} the owner of the "
+                f"schema and of "
+                f"everything in it (ALTER SCHEMA lanes_index OWNER TO {_REGISTER_INDEXER}, "
+                f"then ALTER TABLE, VIEW and SEQUENCE), then run it again"
+                + ("" if _REGISTER_INDEXER in probe["roles"] else
+                   f"; bootstrap --roles-only makes {_REGISTER_INDEXER} first"))
 
     names = register_role_names()
     grant = _register_role_block_parts()[1]
@@ -5352,7 +5460,7 @@ send it to the database only as a SCRAM verifier computed here.
                without it they read sslrootcert=<root file>
 
 Exit: 0 done · 2 refused, nothing written · 64 usage · 69 the admin connection
-failed, or the database refused a step."""
+failed, the database refused a step, or a revoked login kept its membership."""
 
 
 def _register_login_parts() -> dict:
@@ -5722,13 +5830,32 @@ def _login(opts: dict) -> int:
     return EXIT_OK
 
 
+def _register_grantors_query(login: str, group: str) -> str:
+    """Each role that granted `login` its membership of `group`, one a row, as
+    SQL writes its name. PostgreSQL 16 keeps a grant for each grantor."""
+    return ("SELECT quote_ident(pg_catalog.pg_get_userbyid(m.grantor)::text) "
+            "FROM pg_catalog.pg_auth_members m "
+            "JOIN pg_catalog.pg_roles a ON a.oid = m.member "
+            "JOIN pg_catalog.pg_roles g ON g.oid = m.roleid "
+            f"WHERE a.rolname = {_pg_quote(login)} AND g.rolname = {_pg_quote(group)} ORDER BY 1")
+
+
 def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
                   probe: dict, opts: dict) -> int:
     """§1.4'S REVOKE (Y:2302-2309; operations.md §2.4's `revoke`), for each of
     the engineer's logins in turn, the writer's first: its three steps, each
     one `--single-transaction` call that commits before the next, each step's
     result printed as it ends. A login that does not exist is said so; where
-    neither does, nothing is revoked (2)."""
+    neither does, nothing is revoked (2).
+
+    STEP 2 IS READ BACK: PostgreSQL 16's REVOKE takes away only the grant this
+    admin made, and for another grantor's it warns and succeeds. A membership
+    that is still there is named with its grantor and the statement that ends
+    it. The other steps still run, since each shuts something, and the exit is
+    69: a revoke is never called done while the login is still a direct member
+    of its group, which a LOGIN given again would open. Only direct grants are
+    read: one the login reaches through another role, which this command never
+    makes, is not seen here."""
     states, groups = probe["logins"], parts["groups"]
     present = [(login, half) for login, half in logins if login in states]
     if not present:
@@ -5741,6 +5868,7 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
                       f"{'them' if len(missing) > 1 else 'it'} can be revoked; nothing was "
                       f"revoked")
     nologin, revoke_group, end_sessions = parts["revoke"]
+    kept: list[str] = []
     for login, half in logins:
         state = states.get(login)
         if state is None:
@@ -5754,8 +5882,14 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
                else "unchanged (it could not log in)"))
         sys.stdout.flush()
         _register_admin_psql(service, revoke_group, variables, single_transaction=True)
+        left = [row[0] for row in _register_reads(
+            service, "revoked", [_register_grantors_query(login, groups[half])],
+            command="login")[0]]
+        kept += [f"REVOKE {groups[half]} FROM {login} GRANTED BY {grantor};" for grantor in left]
         say(f"login {login}, step 2, its membership of {groups[half]} revoked: "
-            + ("done (an open session's next statement is refused: 42501)" if state["member"]
+            + (f"NOT DONE, it still holds the grant made by "
+               f"{' and by '.join(left)}" if left
+               else "done (an open session's next statement is refused: 42501)" if state["member"]
                else "unchanged (it held none)"))
         sys.stdout.flush()
         out = _register_admin_psql(service, end_sessions, variables, single_transaction=True)
@@ -5765,6 +5899,13 @@ def _login_revoke(service: str, parts: dict, logins: list[tuple[str, str]],
             + (f", {gone} gone before the signal" if gone else "")
             + f"; the admin held {login}'s privileges for this step alone")
         sys.stdout.flush()
+    if kept:
+        note(f"login revoke: NOT DONE. {opts['engineer']} cannot log in, but a membership "
+             f"another role granted is still there, and a REVOKE by the admin "
+             f"{probe['user']} does not end it: a login given LOGIN again would hold it. As a "
+             f"superuser, or as that role without the GRANTED BY, run: {' '.join(kept)} Then "
+             f"run `login revoke` again to check")
+        return EXIT_UNAVAILABLE
     return EXIT_OK
 
 
